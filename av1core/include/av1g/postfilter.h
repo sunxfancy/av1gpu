@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "postfilter_hip.h"
+#else
 /* av1g/postfilter.h - the decoder's post-filters for intra frames, header-only and
  * host + device (one implementation shared by the CPU backend, the GPU kernels and engines):
  *   deblocking loop filter  (spec 7.14)   av1g_lf_edge()   one 4-sample edge segment
@@ -454,5 +457,7 @@ AV1G_HD void av1g_cdef_frame(const av1g_pf_frame *f, uint8_t *const dst[3], cons
     for (int r = 0; r < f->MiRows; r += 2)
         for (int c = 0; c < f->MiCols; c += 2) av1g_cdef_block<BD>(f, dst, dstride, r, c);
 }
+
+#endif
 
 #endif

@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "tuneiq_hip.h"
+#else
 /* av1f/tuneiq.h - libaom v3.13.1 tune=iq decisions (all-intra, avifenc 1.4 defaults), header-only,
  * host + device.  Every function reproduces the cited libaom function exactly (validated against
  * libaom's own bitstreams).  Bit depth (bd = 8 or 10): libaom's high-bitdepth rules - the 10-bit
@@ -220,5 +223,7 @@ AV1G_HD void av1f_tuneiq_fill_fp(av1g_frame_params *fp, int base, int mono) {
     fp->enable_cdef = 1;
     fp->cdef_damping_minus_3 = (uint8_t)(t.cdef_damping - 3);
 }
+
+#endif
 
 #endif

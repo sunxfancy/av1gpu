@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "hd_hip.h"
+#else
 /* av1g/hd.h - host/device portability macros shared by all av1core headers.
  *
  * AV1G_HD      marks functions callable from both host and CUDA device code.
@@ -54,6 +57,8 @@ static __inline int av1g_host_clz32(unsigned x) {
 #define AV1G_HOST_CLZ(x) av1g_host_clz32(x)
 #else
 #define AV1G_HOST_CLZ(x) __builtin_clz(x)
+#endif
+
 #endif
 
 #endif

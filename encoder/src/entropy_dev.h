@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "entropy_dev_hip.h"
+#else
 // device-resident DecisionRecords of a batch (output of k_pack) and their GPU entropy coding
 // through av1core's av1g_gpu::run_batch_device (entropy_dev.cu).
 #ifndef GP_ENTROPY_DEV_H
@@ -47,5 +50,7 @@ int gp_entropy_dev(const GpDevRecords &R, cudaStream_t st, GpEntScratch &scr,
                    std::vector<std::vector<std::vector<uint8_t>>> &tileBytes, double *gpuMs, std::string &err);
 void gp_dev_records_free(GpDevRecords &R, cudaStream_t st);
 void gp_ent_scratch_free(GpEntScratch &s, cudaStream_t st);
+
+#endif
 
 #endif

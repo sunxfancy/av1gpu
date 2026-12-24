@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "pipeline_hip.h"
+#else
 // host API of the GPU AV1 still-image encoder (batch of frames in flight).
 #ifndef GP_PIPELINE_H
 #define GP_PIPELINE_H
@@ -300,5 +303,7 @@ int gp_entropy_gpu(std::vector<GpFrameOut *> &frames, const std::vector<const st
 // ICC profile (may be empty) and the EXIF orientation (irot / imir, on both items).
 int gp_mux_avif(const av1g_frame_params &fp, const uint8_t *obu, size_t obuSize, const uint8_t *alphaObu, size_t alphaSize,
                 const std::vector<uint8_t> &icc, int orientation, std::vector<uint8_t> &avif, std::string &err);
+
+#endif
 
 #endif

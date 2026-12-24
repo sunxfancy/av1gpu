@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "gpu_postfilter_hip.h"
+#else
 /* av1g/gpu_postfilter.h - GPU deblocking + CDEF (spec 7.14 / 7.15), bit-exact with the
  * decoder (same av1g/postfilter.h code as the CPU backend).  All pointers are device
  * pointers; every call is asynchronous on `stream` and returns a cudaError_t value (0 = ok).
@@ -43,4 +46,6 @@ int av1g_gpu_cdef(const av1g_pf_frame *f, uint8_t *const d_out[3], const int out
 #ifdef __cplusplus
 }
 #endif
+#endif
+
 #endif

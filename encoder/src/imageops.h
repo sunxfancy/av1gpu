@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "imageops_hip.h"
+#else
 // ImageMagick-style operations on the decoded planes, on the GPU, before the encode (front ends: --trim and its
 // options).  Host side in imageops.cpp, kernels in k_imageops.cu.
 #ifndef GP_IMAGEOPS_H
@@ -154,5 +157,7 @@ void gp_launch_gray(const GpTrimFrame &f, int aw, int ah, int method, cudaStream
 // --identify-chroma: 256-bin histogram of RGB pixel chroma (0..255) for each of the n frames into dHist[i * 256 + bin]
 // (dHist must be zeroed before the launch; all n frames of one launch share in10)
 void gp_launch_chroma_hist(const GpTrimFrame *dFrames, int n, int maxH, unsigned long long *dHist, int in10, cudaStream_t st);
+
+#endif
 
 #endif

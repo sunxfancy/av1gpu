@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "lfsearch_gpu_hip.h"
+#else
 /* av1f/lfsearch_gpu.h - GPU loop-filter strength search (deblocking levels + CDEF presets and
  * per-64x64 cdef_idx) on top of av1core's bit-exact GPU filters (av1g/gpu_postfilter.h).
  *
@@ -121,4 +124,6 @@ static inline av1f_lf_opts av1f_lf_opts_default(void) {
 #ifdef __cplusplus
 }
 #endif
+#endif
+
 #endif

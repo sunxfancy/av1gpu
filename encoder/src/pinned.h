@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "pinned_hip.h"
+#else
 // per-thread pinned staging for device-to-host downloads.
 // A cudaMemcpyAsync into PAGEABLE host memory is synchronous and (measured with nsys, 2026-10-02)
 // keeps the driver busy while it waits for its stream, blocking other threads' launches/frees: the
@@ -97,4 +100,6 @@ inline GpPinnedStage &gp_pinned() {
     static thread_local GpPinnedStage s;
     return s;
 }
+#endif
+
 #endif

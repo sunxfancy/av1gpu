@@ -18,6 +18,16 @@ endif()
 
 project(av1gpu VERSION 0.14.0 LANGUAGES C CXX)
 
+set(AV1GPU_BACKEND "CUDA" CACHE STRING "GPU encoder backend (CUDA or HIP)")
+set_property(CACHE AV1GPU_BACKEND PROPERTY STRINGS CUDA HIP)
+string(TOUPPER "${AV1GPU_BACKEND}" _av1gpu_backend)
+if(_av1gpu_backend STREQUAL "HIP")
+  include(cmake/hip.cmake)
+  return()
+elseif(NOT _av1gpu_backend STREQUAL "CUDA")
+  message(FATAL_ERROR "AV1GPU_BACKEND must be CUDA or HIP")
+endif()
+
 option(AV1GPU_CUDA "Build the CUDA encoder" ON)
 if(WIN32)
   # the tests use POSIX file APIs and run dav1d / aomdec; on Windows only the encoder is built

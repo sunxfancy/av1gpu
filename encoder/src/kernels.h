@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "kernels_hip.h"
+#else
 // host-callable kernel launchers (implemented in kernels.cu).
 #ifndef GP_KERNELS_H
 #define GP_KERNELS_H
@@ -80,5 +83,7 @@ void gp_launch_set_cdef(av1g_block *blocks, uint32_t nB, const uint32_t *blockFr
 void gp_launch_ll_analysis(const GpBatch &B, const GpLossless &L, const uint32_t *shTotal, int edgeFilter, int fiOn, cudaStream_t st,
                            int bd);
 void gp_launch_ll_recon(const GpBatch &B, const GpLossless &L, int edgeFilter, int fiOn, cudaStream_t st, int bd);
+
+#endif
 
 #endif

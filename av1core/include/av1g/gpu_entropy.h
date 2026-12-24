@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "gpu_entropy_hip.h"
+#else
 // av1g/gpu_entropy.h - GPU symbolization + entropy coding of a batch of DecisionRecords whose
 // arrays are already on the device (M4, device entry point).  Byte-identical to the CPU writer.
 //
@@ -144,4 +147,6 @@ int run_batch_device(const DevBatch &b, cudaStream_t s, void *scratch, size_t sc
 extern int g_entropy_mode;
 
 }  // namespace av1g_gpu
+#endif
+
 #endif

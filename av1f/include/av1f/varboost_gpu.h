@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "varboost_gpu_hip.h"
+#else
 /* av1f/varboost_gpu.h - GPU variance-boost delta-q (libaom tune=iq, deltaq-mode 6), batched.
  *
  * Output per 64x64 superblock (raster over the image's SB grid, sbCols = ceil(W8 / 64),
@@ -73,4 +76,6 @@ int av1f_varboost_host_bd(const void *y, int pitch, int width, int height, int b
 #ifdef __cplusplus
 }
 #endif
+#endif
+
 #endif

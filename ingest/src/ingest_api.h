@@ -1,3 +1,6 @@
+#if defined(AV1GPU_USE_HIP)
+#include "ingest_api_hip.h"
+#else
 /* av1gpu ingest: JPEG -> GPU-resident 4:2:0 / 4:4:4 / mono planes.
  *
  * Plain C ABI (fixed-layout structs), so it can also be bound from other languages, e.g. ctypes.
@@ -202,4 +205,6 @@ int ingest_estimate_quality(const uint16_t *luma, const uint16_t *chroma, int *e
 #ifdef __cplusplus
 }
 #endif
+#endif
+
 #endif
