@@ -345,7 +345,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
     }
     // Keep work submitted to the Windows display GPU short enough for WDDM.
 #ifdef _WIN32
-    constexpr double defaultBatchMp = 4.0, defaultEncodeMp = 4.0;
+    constexpr double defaultBatchMp = 4.0, defaultEncodeMp = 8.0;
     constexpr int defaultEncoders = 1;
 #else
     constexpr double defaultBatchMp = 16.0, defaultEncodeMp = 48.0;

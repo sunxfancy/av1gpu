@@ -16,7 +16,10 @@ JPEG, PNG, zlib and WebP development files. rocJPEG is optional. On Windows
 use a Visual Studio x64 developer shell, Ninja and AMD Clang for C, C++ and HIP.
 For a relocated SDK, set `HIP_PLATFORM=amd`, point `ROCM_PATH` and `HIP_PATH`
 at its root, and put its runtime DLLs and the image DLLs on the executable search path.
-The default HIP reconstruction scheduler submits one diagonal at a time.
+The default HIP reconstruction scheduler processes diagonals in dependency order.
+On Windows, one encoder groups images with an 8 MP encode target and a 4 MP ingest
+target. Each reconstruction dispatch handles at most 64 superblocks, including
+when a batch target is overridden.
 Set `GP_RC_PERSISTENT=1` to test the ready queue shared by independent tiles and images.
 Each dispatch claims up to 128 superblocks of one chroma layout. The Windows HIP
 batch limits also apply to this scheduler.

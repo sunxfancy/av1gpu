@@ -744,6 +744,12 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     stepSeg.push_back(stepOff.back());
     // persistent wavefront scheduler (opt in with GP_RC_PERSISTENT=1; per-diagonal launches avoid cross-workgroup spin waits)
     static const bool rcPersist = getenv("GP_RC_PERSISTENT") && atoi(getenv("GP_RC_PERSISTENT")) != 0;
+    // On Windows, batch independent images without growing a display-GPU dispatch indefinitely.
+#ifdef _WIN32
+    constexpr uint32_t reconDispatchLimit = 64;
+#else
+    constexpr uint32_t reconDispatchLimit = UINT32_MAX;
+#endif
     uint32_t *dSteps = nullptr, *dStepSeg = nullptr;
     GpReconWaveQ q420{}, q444{};
     uint32_t maxW420 = 0, maxW444 = 0;
@@ -756,6 +762,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
             maxStep = std::max(maxStep, steps[s].size());
         }
         uint8_t *bs;
+        if (!rcPersist) maxStep = std::min<size_t>(maxStep, reconDispatchLimit);
         GPCK(A.get(bs, maxStep * gp_recon_scratch_bytes()));
         B.bigScratch = bs;
         if (rcPersist) {
@@ -896,8 +903,15 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
                 first = end;
             }
         } else {
-            for (size_t s = 0; s + 1 < stepOff.size(); s++)
-                gp_launch_recon(B, P, dSteps + stepOff[s], step420[s], stepOff[s + 1] - stepOff[s] - step420[s], hiSt_, bd);
+            for (size_t s = 0; s + 1 < stepOff.size(); ++s) {
+                const uint32_t chromaSplit = stepOff[s] + step420[s];
+                for (uint32_t pos = stepOff[s]; pos < stepOff[s + 1];) {
+                    const uint32_t count = std::min(reconDispatchLimit, stepOff[s + 1] - pos);
+                    const uint32_t n420 = pos < chromaSplit ? std::min(count, chromaSplit - pos) : 0;
+                    gp_launch_recon(B, P, dSteps + pos, n420, count - n420, hiSt_, bd);
+                    pos += count;
+                }
+            }
         }
         GPCK(hipEventRecord(evx_[1], hiSt_));
         GPCK(hipStreamWaitEvent(st, evx_[1], 0));
