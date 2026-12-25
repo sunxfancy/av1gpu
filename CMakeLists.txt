@@ -1,17 +1,30 @@
+# av1gpu builds an AV1 still-image encoder with CUDA or HIP, or the CPU libraries and tests.
+#
+#   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAV1GPU_BACKEND=CUDA
+#   cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DAV1GPU_BACKEND=HIP
+#   cmake -S . -B build-cpu -G Ninja -DAV1GPU_BACKEND=CPU
+#
+# Set CMAKE_CUDA_ARCHITECTURES or CMAKE_HIP_ARCHITECTURES to target a specific GPU.
+# CPU builds provide the bitstream writer, AVIF muxer and decoder tests without a GPU toolkit.
+# On Windows, tools/windows/build.ps1 builds CUDA with MSVC and vcpkg image libraries.
+# For HIP with AMD Clang in a Visual Studio developer shell, see docs/GPU_BACKENDS.md.
 cmake_minimum_required(VERSION 3.24)
 project(av1gpu VERSION 0.14.0 LANGUAGES C CXX)
 
-set(AV1GPU_BACKEND "CUDA" CACHE STRING "GPU encoder backend (CUDA or HIP)")
-set_property(CACHE AV1GPU_BACKEND PROPERTY STRINGS CUDA HIP)
+set(AV1GPU_BACKEND "CUDA" CACHE STRING "Build backend (CPU, CUDA or HIP)")
+set_property(CACHE AV1GPU_BACKEND PROPERTY STRINGS CPU CUDA HIP)
 string(TOUPPER "${AV1GPU_BACKEND}" _av1gpu_backend)
 if(_av1gpu_backend STREQUAL "HIP")
   set(host_suffix "_hip")
-elseif(_av1gpu_backend STREQUAL "CUDA")
+elseif(_av1gpu_backend MATCHES "^(CPU|CUDA)$")
   set(host_suffix "")
 else()
-  message(FATAL_ERROR "AV1GPU_BACKEND must be CUDA or HIP")
+  message(FATAL_ERROR "AV1GPU_BACKEND must be CPU, CUDA or HIP")
 endif()
-option(AV1GPU_${_av1gpu_backend} "Build the ${_av1gpu_backend} encoder" ON)
+# Accept existing presets and build caches that disable the selected GPU backend.
+if(DEFINED AV1GPU_${_av1gpu_backend} AND NOT AV1GPU_${_av1gpu_backend})
+  set(_av1gpu_backend CPU)
+endif()
 if(WIN32)
   # the tests use POSIX file APIs and run dav1d / aomdec; on Windows only the encoder is built
   option(AV1GPU_TESTS "Build the tests" OFF)
@@ -61,7 +74,7 @@ if(AV1GPU_TESTS)
   add_test(NAME avif_alpha COMMAND avif_alpha_test)
 endif()
 
-if(NOT AV1GPU_${_av1gpu_backend})
+if(_av1gpu_backend STREQUAL "CPU")
   return()
 endif()
 
@@ -82,7 +95,8 @@ else()
 endif()
 find_package(Threads REQUIRED)
 
-# av1core GPU backend: symbolization + entropy coding, deblocking + CDEF
+# av1core GPU backend: symbolization + entropy coding, deblocking + CDEF.
+# av1gpu_configure_backend() applies the default-stream policy in cmake/{cuda,hip}.cmake.
 add_library(av1core_gpu STATIC av1core/src/gpu_entropy.${gpu_ext} av1core/src/gpu_postfilter.${gpu_ext})
 target_link_libraries(av1core_gpu PUBLIC av1core ${gpu_runtime})
 # av1f: libaom tune=iq decisions, variance boost, loop-filter / CDEF strength search

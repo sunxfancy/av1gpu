@@ -23,6 +23,7 @@ set(CMAKE_HIP_STANDARD 17)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 
 function(av1gpu_configure_backend)
+  # Keep the HIP default stream consistent with the caller that fills the device records.
   target_link_libraries(av1core_gpu PRIVATE hip::hipcub)
   option(AV1GPU_ROCJPEG "Enable optional AMD rocJPEG hardware JPEG decode in ingest" ON)
   if(AV1GPU_ROCJPEG)

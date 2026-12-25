@@ -19,18 +19,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build dav1d aom-tools
-      - run: cmake -S . -B build -G Ninja -DAV1GPU_CUDA=OFF
+      - run: cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=CPU
       - run: cmake --build build
       - run: build/av1g_fuzz --seed 1 --count 1000 --quiet
 
   hip-linux:
-    name: HIP / Ubuntu ${{ matrix.ubuntu }} / ROCm ${{ matrix.rocm }}
+    name: HIP / Ubuntu ${{ matrix.ubuntu }} / ROCm ${{ matrix.rocm }} / ${{ matrix.compiler }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         ubuntu: ["22.04", "24.04"]
         rocm: ["7.1.1", "7.2.1"]
+        compiler: [amdclang]
+        include:
+          - ubuntu: "24.04"
+            rocm: "7.2.1"
+            compiler: clang-23
     container: rocm/dev-ubuntu-${{ matrix.ubuntu }}:${{ matrix.rocm }}-complete
     steps:
       - uses: actions/checkout@v4
@@ -41,9 +46,22 @@ jobs:
           python3 -m venv /tmp/cmake-env
           /tmp/cmake-env/bin/pip install cmake==3.31.6
           echo /tmp/cmake-env/bin >> "$GITHUB_PATH"
+      - name: Install upstream LLVM Clang for HIP
+        if: matrix.compiler == 'clang-23'
+        shell: bash
+        run: |
+          apt-get install -y ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' > /etc/apt/sources.list.d/llvm.list
+          apt-get update
+          apt-get install -y clang-23 lld-23
+          /usr/bin/clang++-23 --version
+          echo 'HIPCXX=/usr/bin/clang++-23' >> "$GITHUB_ENV"
+          echo 'HIPFLAGS=--rocm-path=/opt/rocm' >> "$GITHUB_ENV"
       - name: Compile the encoder and tests for RDNA 4
         run: |
-          cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=HIP -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_BUILD_TYPE=Release -DAV1GPU_TESTS=ON
+          cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=HIP -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_BUILD_TYPE=Release -DAV1GPU_TESTS=ON
+          if [ -n "${HIPCXX:-}" ]; then test "$(sed -n 's/^CMAKE_HIP_COMPILER:[^=]*=//p' build/CMakeCache.txt)" = "$HIPCXX"; fi
           cmake --build build --parallel 2
       - name: Run host tests and validate the HIP CLI
         run: ctest --test-dir build --output-on-failure --no-tests=error -R '^(fuzz_dav1d_aomdec|fuzz_lossless|avif_alpha|help_lists_options)$'

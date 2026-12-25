@@ -47,7 +47,9 @@ else()
 endif()
 
 function(av1gpu_configure_backend)
-  # Entropy uses a per-thread default stream. Clang needs the cc1 option.
+  # Per-thread default stream: the entropy thread can overlap the next encode.
+  # nvcc accepts --default-stream; Clang CUDA needs the flag forwarded to cc1
+  # to select per-thread launches and runtime API entry points.
   target_compile_options(av1core_gpu PRIVATE
     "$<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:SHELL:--default-stream per-thread>"
     "$<$<COMPILE_LANG_AND_ID:CUDA,Clang>:SHELL:-Xclang -fgpu-default-stream=per-thread>")

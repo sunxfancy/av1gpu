@@ -412,7 +412,7 @@ GPU. CMake compiles as many of them at once as the free memory allows (one per 2
 GB or more free, a native Blackwell build took 13 minutes instead of 40. `-DAV1GPU_RECON_JOBS=N` sets the
 number.
 
-`-DAV1GPU_CUDA=OFF` builds just the CPU pieces: the bitstream writer, the AVIF muxer and the fuzz
+`-DAV1GPU_BACKEND=CPU` (formerly `-DAV1GPU_CUDA=OFF`) builds just the CPU pieces: the bitstream writer, the AVIF muxer and the fuzz
 test. That build needs no CUDA toolkit.
 
 **Building with Clang.** Clang can compile the CUDA code instead of nvcc. Tested with Clang 23.1.5 (from
