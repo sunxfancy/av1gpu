@@ -1,12 +1,9 @@
-#if defined(AV1GPU_USE_HIP)
-#include "imageops_hip.h"
-#else
 // ImageMagick-style operations on the decoded planes, on the GPU, before the encode (front ends: --trim and its
 // options).  Host side in imageops.cpp, kernels in k_imageops.cu.
 #ifndef GP_IMAGEOPS_H
 #define GP_IMAGEOPS_H
 
-#include <cuda_runtime.h>
+#include "av1g/gpu_runtime.h"
 #include <stdint.h>
 #include <string>
 #include <vector>
@@ -76,7 +73,7 @@ struct GpTrimFrame {
 };
 
 // Measure frames[i] (one launch for all of them, on st, then a wait for st): boxes[i].
-int gp_trim_measure(const std::vector<GpTrimFrame> &frames, const GpTrim &t, cudaStream_t st, std::vector<GpTrimBox> &boxes,
+int gp_trim_measure(const std::vector<GpTrimFrame> &frames, const GpTrim &t, av1g_gpu_stream st, std::vector<GpTrimBox> &boxes,
                     std::string &err);
 // The verdict for a w x h window whose measurement is b, and with GP_TRIM_CUT the kept rectangle (window coordinates,
 // the margin added and clipped to the window).
@@ -88,7 +85,7 @@ struct GpChroma {
     int max = 0;
 };
 // Measure each frame's chroma histogram on st (one launch per bit depth, then a wait for st) and derive p99 / max.
-int gp_chroma_measure(const std::vector<GpTrimFrame> &frames, cudaStream_t st, std::vector<GpChroma> &out, std::string &err);
+int gp_chroma_measure(const std::vector<GpTrimFrame> &frames, av1g_gpu_stream st, std::vector<GpChroma> &out, std::string &err);
 
 // --grayscale METHOD / --colorspace Gray (= Rec709Luma): ImageMagick's -grayscale methods, on the gamma-encoded RGB.
 enum GpGray { GP_GRAY_NONE = 0, GP_GRAY_REC601, GP_GRAY_REC709, GP_GRAY_AVERAGE, GP_GRAY_BRIGHTNESS, GP_GRAY_LIGHTNESS, GP_GRAY_RMS };
@@ -137,27 +134,25 @@ GpToneMap gp_tone_map(const GpTone &t, float lo = 0.f, float hi = 1.f);
 
 // kernels (k_imageops.cu).  in10: the frames' samples are uint16_t (all n frames of one launch alike); dBoxes must
 // hold left = top = INT_MAX, right = bottom = -1 before the launch
-void gp_launch_trim_measure(const GpTrimFrame *dFrames, int n, int maxH, float thr, GpTrimBox *dBoxes, int in10, cudaStream_t st,
+void gp_launch_trim_measure(const GpTrimFrame *dFrames, int n, int maxH, float thr, GpTrimBox *dBoxes, int in10, av1g_gpu_stream st,
                             bool specks = false);
 // --trim-specks: the frames' cells (dFrames[i].ink / dense, see GpTrimFrame) filled, before gp_launch_trim_measure,
 // which then counts a pixel's difference from corner k only where its cell keeps bit k.  maxCells: the most cells of
 // any frame
-void gp_launch_trim_specks(const GpTrimFrame *dFrames, int n, int maxCells, float thr, int in10, cudaStream_t st);
+void gp_launch_trim_specks(const GpTrimFrame *dFrames, int n, int maxCells, float thr, int in10, av1g_gpu_stream st);
 // the speck filter's rule (k_speck_dense / k_speck_keep): ink is dense in a cell when at least kSpeckDense of the
 // (2 kSpeckReach + 1)^2 cells around it hold ink, and a cell's ink counts when a dense cell is within kSpeckReach cells
 constexpr int kSpeckReach = 3;
 constexpr int kSpeckDense = 6;
 // --auto-level: atomicMin / atomicMax of the float bits of f's R, G, B samples in its window into dRange[0] / [1]
-void gp_launch_tone_range(const GpTrimFrame &f, int *dRange, cudaStream_t st);
+void gp_launch_tone_range(const GpTrimFrame &f, int *dRange, av1g_gpu_stream st);
 // m applied to f's planes (aw x ah luma samples), luma in place; the chroma read from f.p[1], f.p[2] and written to du, dv
 // (with f.up they can't be the same planes: k_tone reads neighbouring samples)
-void gp_launch_tone(const GpTrimFrame &f, int aw, int ah, const GpToneMap &m, void *du, void *dv, cudaStream_t st);
+void gp_launch_tone(const GpTrimFrame &f, int aw, int ah, const GpToneMap &m, void *du, void *dv, av1g_gpu_stream st);
 // f's Y plane (aw x ah samples) replaced by the gray of each pixel (window fields of f unused)
-void gp_launch_gray(const GpTrimFrame &f, int aw, int ah, int method, cudaStream_t st);
+void gp_launch_gray(const GpTrimFrame &f, int aw, int ah, int method, av1g_gpu_stream st);
 // --identify-chroma: 256-bin histogram of RGB pixel chroma (0..255) for each of the n frames into dHist[i * 256 + bin]
 // (dHist must be zeroed before the launch; all n frames of one launch share in10)
-void gp_launch_chroma_hist(const GpTrimFrame *dFrames, int n, int maxH, unsigned long long *dHist, int in10, cudaStream_t st);
-
-#endif
+void gp_launch_chroma_hist(const GpTrimFrame *dFrames, int n, int maxH, unsigned long long *dHist, int in10, av1g_gpu_stream st);
 
 #endif

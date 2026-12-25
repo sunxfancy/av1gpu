@@ -1,6 +1,3 @@
-#if defined(AV1GPU_USE_HIP)
-#include "postfilter_hip.h"
-#else
 /* av1g/postfilter.h - the decoder's post-filters for intra frames, header-only and
  * host + device (one implementation shared by the CPU backend, the GPU kernels and engines):
  *   deblocking loop filter  (spec 7.14)   av1g_lf_edge()   one 4-sample edge segment
@@ -40,7 +37,7 @@
 #ifndef AV1G_PF_STAT
 #define AV1G_PF_STAT(kind) ((void)0)
 #endif
-#if defined(__CUDA_ARCH__)
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
 #define AV1G_PF_UNROLL _Pragma("unroll")   /* keeps small fixed-size arrays (CDEF taps, wide filter) in registers */
 #else
 #define AV1G_PF_UNROLL
@@ -260,7 +257,7 @@ AV1G_HD void av1g_deblock_frame(const av1g_pf_frame *f) {
 
 /* ---------------- CDEF ---------------- */
 AV1G_HD int av1g_floor_log2(uint32_t x) {  /* FloorLog2; -1 for 0 */
-#ifdef __CUDA_ARCH__
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
     return 31 - __clz((int)x);
 #else
     return x ? 31 - AV1G_HOST_CLZ(x) : -1;
@@ -457,7 +454,5 @@ AV1G_HD void av1g_cdef_frame(const av1g_pf_frame *f, uint8_t *const dst[3], cons
     for (int r = 0; r < f->MiRows; r += 2)
         for (int c = 0; c < f->MiCols; c += 2) av1g_cdef_block<BD>(f, dst, dstride, r, c);
 }
-
-#endif
 
 #endif

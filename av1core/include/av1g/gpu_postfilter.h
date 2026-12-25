@@ -1,6 +1,3 @@
-#if defined(AV1GPU_USE_HIP)
-#include "gpu_postfilter_hip.h"
-#else
 /* av1g/gpu_postfilter.h - GPU deblocking + CDEF (spec 7.14 / 7.15), bit-exact with the
  * decoder (same av1g/postfilter.h code as the CPU backend).  All pointers are device
  * pointers; every call is asynchronous on `stream` and returns a cudaError_t value (0 = ok).
@@ -24,7 +21,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <cuda_runtime_api.h>
+#include "av1g/gpu_runtime.h"
 #include "av1g/decisions.h"
 #include "av1g/postfilter.h"
 
@@ -35,17 +32,15 @@ extern "C" {
 size_t av1g_gpu_pf_scratch_size(const av1g_frame_params *fp);
 /* f receives the frame parameters and the map pointers inside d_scratch (plane pointers zeroed) */
 int av1g_gpu_pf_prepare(const av1g_frame_params *fp, const av1g_block *d_blocks, uint32_t n_blocks, void *d_scratch,
-                        av1g_pf_frame *f, cudaStream_t stream);
+                        av1g_pf_frame *f, av1g_gpu_stream stream);
 /* the same without any work on the device: maps (and CDEF directions) that a previous prepare (+ cdef_dir) left in
  * d_scratch, with fp's frame parameters (e.g. the strengths a search chose) */
 void av1g_gpu_pf_attach(const av1g_frame_params *fp, void *d_scratch, av1g_pf_frame *f);
-int av1g_gpu_deblock(const av1g_pf_frame *f, cudaStream_t stream);
-int av1g_gpu_cdef_dir(const av1g_pf_frame *f, cudaStream_t stream);
-int av1g_gpu_cdef(const av1g_pf_frame *f, uint8_t *const d_out[3], const int out_stride[3], cudaStream_t stream);
+int av1g_gpu_deblock(const av1g_pf_frame *f, av1g_gpu_stream stream);
+int av1g_gpu_cdef_dir(const av1g_pf_frame *f, av1g_gpu_stream stream);
+int av1g_gpu_cdef(const av1g_pf_frame *f, uint8_t *const d_out[3], const int out_stride[3], av1g_gpu_stream stream);
 
 #ifdef __cplusplus
 }
 #endif
-#endif
-
 #endif

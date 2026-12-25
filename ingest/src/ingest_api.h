@@ -1,6 +1,3 @@
-#if defined(AV1GPU_USE_HIP)
-#include "ingest_api_hip.h"
-#else
 /* av1gpu ingest: JPEG -> GPU-resident 4:2:0 / 4:4:4 / mono planes.
  *
  * Plain C ABI (fixed-layout structs), so it can also be bound from other languages, e.g. ctypes.
@@ -138,7 +135,7 @@ typedef struct ingest_batch {
   uint8_t *native;            /* device pointer (keep_native only) */
   int64_t native_bytes;
   ingest_image *images;       /* host array [n_images], valid until release */
-  void *stream;               /* cudaStream_t the batch was produced on (already synchronized) */
+  void *stream;               /* GPU stream the batch was produced on (already synchronized) */
   float h2d_ms, gpu_ms;       /* device time: H2D copies, all decode/finalize work after the copies */
   float hw_ms;                /* part of gpu_ms spent in nvJPEG hardware decode calls */
   int32_t n_hw;               /* images decoded by the hardware engine */
@@ -205,6 +202,4 @@ int ingest_estimate_quality(const uint16_t *luma, const uint16_t *chroma, int *e
 #ifdef __cplusplus
 }
 #endif
-#endif
-
 #endif
