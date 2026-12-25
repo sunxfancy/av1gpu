@@ -1930,18 +1930,10 @@ __global__ void AV1G_LAUNCH_BOUNDS(RC_NT, 4) k_recon_persist(GpBatch B, GpParams
         const uint32_t sb = S.nextSb;
         if (sb == 0xFFFFFFFFu) break;
         // Acquire fence on every thread of the CTA so L0/L1 invalidates stale lines from earlier SBs
-#if defined(__HIP_PLATFORM_AMD__)
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-#else
         __threadfence();
-#endif
         k_recon_sb<SS, BD>(B, P, S, sb);
         // Release fence on every thread of the CTA before thread 0 unlocks successors
-#if defined(__HIP_PLATFORM_AMD__)
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-#else
         __threadfence();
-#endif
         __syncthreads();
         if (tid == 0) {
             const int32_t s0 = Q.succ0[sb], s1 = Q.succ1[sb];
