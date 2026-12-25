@@ -72,17 +72,15 @@ jobs:
         run: ctest --test-dir build --output-on-failure --no-tests=error -R '^(fuzz_dav1d_aomdec|fuzz_lossless|avif_alpha|help_lists_options)$'
 
   hip-windows:
-    name: HIP / ${{ matrix.os }} / ROCm ${{ matrix.release }}
-    runs-on: ${{ matrix.os }}
+    name: HIP / windows-2025 / ROCm ${{ matrix.release }}
+    runs-on: windows-2025
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2022
-            release: "7.2"
+          - release: "7.2"
             wheel: "7.2.0.dev0"
-          - os: windows-2025
-            release: "7.2.1"
+          - release: "7.2.1"
             wheel: "7.2.1"
     steps:
       - uses: actions/checkout@v4
@@ -193,7 +191,7 @@ jobs:
           - cuda: "13.4.3"
             archs: "75"
     name: windows-build (CUDA ${{ matrix.cuda }})
-    runs-on: windows-2022
+    runs-on: windows-2025
     defaults:
       run:
         shell: pwsh
@@ -201,6 +199,10 @@ jobs:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-deps\vcpkg-archives
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.4"
       - uses: actions/cache@v4
         with:
           path: build-deps/vcpkg-archives
@@ -208,7 +210,7 @@ jobs:
           restore-keys: vcpkg-x64-windows-static-
       - uses: ./.github/actions/ccache
         with:
-          key: ccache-windows-2022-cuda${{ matrix.cuda }}-${{ matrix.archs }}-msvc
+          key: ccache-windows-2025-cuda${{ matrix.cuda }}-${{ matrix.archs }}-msvc
       - run: ./tools/windows/build.ps1 -Archs "${{ matrix.archs }}" -CudaVersion ${{ matrix.cuda }} -Jobs 2 -Ccache
       - run: ccache -sv; ccache --evict-older-than "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:CCACHE_T0)s"
       - run: build/av1gpu.exe --help

@@ -145,7 +145,7 @@ jobs:
           - {cuda: "12.9.1", recon: "k_recon k_recon_444_8"}
           - {cuda: "12.9.1", recon: "k_recon_420_10 k_recon_444_10"}
     name: windows-recon (CUDA ${{ matrix.cuda }}, ${{ matrix.recon }})
-    runs-on: windows-2022
+    runs-on: windows-2025
     defaults:
       run:
         shell: pwsh
@@ -153,6 +153,10 @@ jobs:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-deps\vcpkg-archives
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.4"
       - uses: actions/cache@v4
         with:
           path: build-deps/vcpkg-archives
@@ -161,7 +165,7 @@ jobs:
       - if: env.CCACHE == 'true'
         uses: ./.github/actions/ccache
         with:
-          key: ccache-release-windows-2022-cuda${{ matrix.cuda }}-all-msvc-${{ strategy.job-index }}
+          key: ccache-release-windows-2025-cuda${{ matrix.cuda }}-all-msvc-${{ strategy.job-index }}
       - env:
           CUDA_VERSION: ${{ matrix.cuda }}
           RECON: ${{ matrix.recon }}
@@ -188,7 +192,7 @@ jobs:
           - cuda: "12.9.1"
             suffix: "-cuda12"
     name: windows-x86_64${{ matrix.suffix }}
-    runs-on: windows-2022
+    runs-on: windows-2025
     defaults:
       run:
         shell: pwsh
@@ -196,6 +200,10 @@ jobs:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-deps\vcpkg-archives
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.4"
       - uses: actions/cache@v4
         with:
           path: build-deps/vcpkg-archives
@@ -204,7 +212,7 @@ jobs:
       - if: env.CCACHE == 'true'
         uses: ./.github/actions/ccache
         with:
-          key: ccache-release-windows-2022-cuda${{ matrix.cuda }}-all-msvc-rest
+          key: ccache-release-windows-2025-cuda${{ matrix.cuda }}-all-msvc-rest
       - uses: actions/download-artifact@v4
         with:
           pattern: recon-windows-${{ matrix.cuda }}-*
