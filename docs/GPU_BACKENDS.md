@@ -1,5 +1,7 @@
 # GPU backend build guide
 
+[简体中文](GPU_BACKENDS.zh-CN.md)
+
 CUDA is the default. Select `-DAV1GPU_BACKEND=CPU` for the CPU libraries and tests.
 Existing `-DAV1GPU_CUDA=OFF` builds remain supported. For AMD, select HIP
 in a separate build directory. Both builds produce the same `av1gpu` CLI.
