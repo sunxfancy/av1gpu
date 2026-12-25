@@ -17,7 +17,9 @@ use a Visual Studio x64 developer shell, Ninja and AMD Clang for C, C++ and HIP.
 For a relocated SDK, set `HIP_PLATFORM=amd`, point `ROCM_PATH` and `HIP_PATH`
 at its root, and put its runtime DLLs and the image DLLs on the executable search path.
 The default HIP reconstruction scheduler submits one diagonal at a time.
-Set `GP_RC_PERSISTENT=1` only when testing the experimental persistent scheduler.
+Set `GP_RC_PERSISTENT=1` to test the ready queue shared by independent tiles and images.
+Each dispatch claims up to 128 superblocks of one chroma layout. The Windows HIP
+batch limits also apply to this scheduler.
 
 On Windows HIP, the default uses AMD GPU analysis, partition decisions,
 reconstruction and filtering, followed by CPU entropy coding. The optional

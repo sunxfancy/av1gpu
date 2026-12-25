@@ -1898,8 +1898,8 @@ __global__ void AV1G_LAUNCH_BOUNDS(RC_NT, 4) k_recon(GpBatch B, GpParams P, cons
     k_recon_sb<SS, BD>(B, P, S, sbList[blockIdx.x]);
 }
 
-// Persistent wavefront scheduler: one kernel launch per chroma layout (eliminates per-diagonal launch latency
-// and inter-tile / inter-row tail stalls).  Uses device-scoped acquire/release fences across ALL threads of the
+// Persistent wavefront scheduler: independent tiles publish ready superblocks into a shared queue.
+// Uses device-scoped acquire/release fences across ALL threads of the
 // CTA so reconstructed pixels and context maps written by predecessor CTAs on other CUs are coherent through
 // RDNA L0/L1 and CDNA L1 caches.
 template <int SS, int BD>
@@ -1908,35 +1908,47 @@ __global__ void AV1G_LAUNCH_BOUNDS(RC_NT, 4) k_recon_persist(GpBatch B, GpParams
     const int tid = threadIdx.x;
     for (;;) {
         if (tid == 0) {
+            // Only claim published work. If no predecessor finishes while we poll,
+            // retire; each remaining producer polls again after publishing successors.
+            uint32_t next = 0xFFFFFFFFu;
+            for (unsigned idle = 0; idle < 128;) {
 #if defined(__HIP_PLATFORM_AMD__)
-            const uint32_t ticket = __hip_atomic_fetch_add(Q.head, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                const uint32_t ticket = __hip_atomic_load(Q.head, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 #else
-            const uint32_t ticket = atomicAdd(Q.head, 1u);
+                const uint32_t ticket = atomicAdd(Q.head, 0u);
 #endif
-            if (ticket >= Q.total) {
-                S.nextSb = 0xFFFFFFFFu;
-            } else {
-                uint32_t next;
+                if (ticket >= Q.total) break;
 #if defined(__HIP_PLATFORM_AMD__)
-                while ((next = __hip_atomic_load(&Q.readyQ[ticket], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) == 0xFFFFFFFFu) {
-                    av1g_nanosleep(32);
-                }
+                const uint32_t ready = __hip_atomic_load(&Q.readyQ[ticket], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 #else
-                while ((next = *(const volatile uint32_t *)&Q.readyQ[ticket]) == 0xFFFFFFFFu) {
-                    av1g_nanosleep(32);
-                }
+                const uint32_t ready = atomicAdd(&Q.readyQ[ticket], 0u);
 #endif
-                S.nextSb = next;
+                if (ready == 0xFFFFFFFFu) {
+                    ++idle;
+                    av1g_nanosleep(32);
+                } else if (atomicCAS(Q.head, ticket, ticket + 1u) == ticket) {
+                    next = ready;
+                    break;
+                }
             }
+            S.nextSb = next;
         }
         __syncthreads();
         const uint32_t sb = S.nextSb;
         if (sb == 0xFFFFFFFFu) break;
         // Acquire fence on every thread of the CTA so L0/L1 invalidates stale lines from earlier SBs
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
         __threadfence();
+#endif
         k_recon_sb<SS, BD>(B, P, S, sb);
         // Release fence on every thread of the CTA before thread 0 unlocks successors
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#else
         __threadfence();
+#endif
         __syncthreads();
         if (tid == 0) {
             const int32_t s0 = Q.succ0[sb], s1 = Q.succ1[sb];
@@ -1946,7 +1958,7 @@ __global__ void AV1G_LAUNCH_BOUNDS(RC_NT, 4) k_recon_persist(GpBatch B, GpParams
                 const int32_t sc = succs[k];
                 if (sc >= 0) {
 #if defined(__HIP_PLATFORM_AMD__)
-                    if (__hip_atomic_fetch_sub(&Q.depRem[sc], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT) == 1u) {
+                    if (__hip_atomic_fetch_sub(&Q.depRem[sc], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == 1u) {
                         const uint32_t pos = __hip_atomic_fetch_add(Q.tail, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                         __hip_atomic_store(&Q.readyQ[pos], (uint32_t)sc, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                     }
@@ -1954,7 +1966,7 @@ __global__ void AV1G_LAUNCH_BOUNDS(RC_NT, 4) k_recon_persist(GpBatch B, GpParams
                     if (atomicSub(&Q.depRem[sc], 1u) == 1u) {
                         const uint32_t pos = atomicAdd(Q.tail, 1u);
                         __threadfence();
-                        *(volatile uint32_t *)&Q.readyQ[pos] = (uint32_t)sc;
+                        atomicExch(&Q.readyQ[pos], (uint32_t)sc);
                         __threadfence();
                     }
 #endif

@@ -56,15 +56,15 @@ void gp_launch_resize(const void *src, int spitch, int in10, int sx0, int tw, co
 void gp_launch_recon(const GpBatch &B, const GpParams &P, const uint32_t *dSbList, uint32_t n420, uint32_t n444, av1g_gpu_stream st,
                      int bd = 8);
 #if defined(AV1GPU_USE_HIP)
-// persistent wavefront queue (one launch per chroma layout, eliminating per-diagonal launch overhead and tail stalls)
+// Persistent ready queue per chroma layout, shared across bounded dispatches.
 struct GpReconWaveQ {
-    uint32_t *readyQ;    // [total] ready SB indices, initialized with roots and 0xFFFFFFFFu elsewhere
+    uint32_t *readyQ;    // ready SB indices for the layout, initialized with roots and 0xFFFFFFFFu elsewhere
     uint32_t *depRem;    // [nSb] remaining predecessor count per global SB
     const int32_t *succ0; // [nSb] horizontal / downward successor SB index (-1 if none)
     const int32_t *succ1; // [nSb] below-left diagonal successor SB index (-1 if none)
     uint32_t *head;      // [1] next ticket to dequeue (init 0)
     uint32_t *tail;      // [1] next slot to enqueue (init nRoots)
-    uint32_t total;      // total SBs in this chroma layout group
+    uint32_t total;      // exclusive ticket limit (full layout at setup, current slice at launch)
 };
 void gp_launch_recon_persist(const GpBatch &B, const GpParams &P, const GpReconWaveQ &q420, uint32_t maxW420,
                              const GpReconWaveQ &q444, uint32_t maxW444, av1g_gpu_stream st, int bd = 8);

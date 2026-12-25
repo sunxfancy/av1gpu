@@ -883,7 +883,18 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         GPCK(hipEventRecord(evx_[0], st));
         GPCK(hipStreamWaitEvent(hiSt_, evx_[0], 0));
         if (rcPersist) {
-            gp_launch_recon_persist(B, P, q420, maxW420, q444, maxW444, hiSt_, bd);
+            // Carry the dependency and ready queues across bounded dispatches. The
+            // end ticket is exclusive, so no dispatch claims work from the next slice.
+            constexpr uint32_t quantum = 128;
+            const uint32_t total = std::max(q420.total, q444.total);
+            for (uint32_t first = 0; first < total;) {
+                const uint32_t end = first + std::min(quantum, total - first);
+                auto a = q420, b = q444;
+                a.total = first < q420.total ? std::min(end, q420.total) : 0;
+                b.total = first < q444.total ? std::min(end, q444.total) : 0;
+                gp_launch_recon_persist(B, P, a, maxW420, b, maxW444, hiSt_, bd);
+                first = end;
+            }
         } else {
             for (size_t s = 0; s + 1 < stepOff.size(); s++)
                 gp_launch_recon(B, P, dSteps + stepOff[s], step420[s], stepOff[s + 1] - stepOff[s] - step420[s], hiSt_, bd);
