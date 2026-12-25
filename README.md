@@ -5,15 +5,20 @@
   </picture>
 </p>
 
-<p align="center">
-  <a href="https://github.com/maddog107/av1gpu/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/maddog107/av1gpu?include_prereleases&style=flat-square&color=2a78d6"></a>
-  <a href="https://github.com/maddog107/av1gpu/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/maddog107/av1gpu/ci.yml?style=flat-square&label=CI"></a>
-  <a href="LICENSE"><img alt="License: BSD 2-Clause" src="https://img.shields.io/badge/license-BSD--2--Clause-1baf7a?style=flat-square"></a>
-  <img alt="CUDA 12+" src="https://img.shields.io/badge/CUDA-12%2B-76b900?style=flat-square&logo=nvidia&logoColor=white">
-  <img alt="Output: AV1 / AVIF" src="https://img.shields.io/badge/output-AV1%20%2F%20AVIF-eb6834?style=flat-square">
-  <a href="docs/RESULTS.md"><img alt="Tested GPUs: RTX PRO 2000, L4, RTX PRO 4500" src="https://img.shields.io/badge/tested%20on-RTX%20PRO%202000%20%C2%B7%20L4%20%C2%B7%20RTX%20PRO%204500-6250d6?style=flat-square"></a>
-  <a href="https://github.com/maddog107/av1gpu/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/maddog107/av1gpu?style=flat-square&color=eda100"></a>
-</p>
+# av1gpu for CUDA and ROCm/HIP
+
+Encode JPEG, PNG and WebP still images to AVIF on NVIDIA or AMD GPUs. Select the backend at build time. Both builds use the same CLI, for example `av1gpu photo.jpg photo.avif`.
+
+| Backend | CMake selection | Validation on this branch |
+|---|---|---|
+| NVIDIA CUDA | `-DAV1GPU_BACKEND=CUDA` (default) | Built with nvcc 12.8 for `sm_89`; CLI startup verified. |
+| AMD ROCm/HIP | `-DAV1GPU_BACKEND=HIP -DCMAKE_HIP_ARCHITECTURES=gfx1201` | Windows, ROCm 7.2.1, Radeon AI PRO R9700. Four images passed byte-for-byte reconstruction checks with dav1d and libaom. |
+
+[CUDA and HIP build guide, including Windows](docs/GPU_BACKENDS.md)
+
+On Windows HIP, mode search, partitioning, reconstruction and filtering run on the GPU. Entropy coding defaults to the CPU because `--gpu-entropy` can intermittently stall on the R9700 under WDDM. CUDA and Linux HIP default to GPU entropy coding.
+
+**R9700 sample run.** Four images (3.58 MP total, quality 60) took **1.09 s** end to end, the median of three batch runs. AVIF files were **53–82% smaller** than their respective JPEG or PNG inputs.
 
 <p align="center">
   <img alt="A 12-megapixel photo of a maroon 1962 Opel Kapitän split down the middle: the left half is the 6,031 KB original JPEG, the right half av1gpu's 421 KB AVIF. The seam is invisible." src="docs/img/hero-car.jpg" width="900"><br>
@@ -21,21 +26,9 @@
   Photo: <a href="https://www.flickr.com/photos/yakobusan/20438833739">Untitled</a> by Jakob Montrasio, CC BY 2.0.</sub>
 </p>
 
-> [!TIP]
-> **TL;DR:** av1gpu converts JPEGs to AVIF on an NVIDIA GPU **12× faster than libaom on 16 CPU threads, with about
-> the same file sizes**, using 0.4 of one CPU core. Files come out **86 % smaller than the JPEGs** and **30 % smaller
-> than WebP**, and it is **22× faster than NVENC**, the AV1 encoder built into the same GPU. 4:4:4, 10-bit, lossless
-> and transparency included. One prebuilt binary, no CPU farm.
-
-[CUDA / ROCm build instructions](docs/GPU_BACKENDS.md)
-
 ## ⚡ Overview
 
-A CUDA encoder for AV1 still images that writes AVIF. Mode search, partitioning, reconstruction,
-loop-filter decisions and entropy coding all run on the GPU's general-purpose CUDA cores. It does not
-use NVENC, the GPU's fixed-function video encoder, which on the same card is 22× slower and makes about 26 %
-bigger files ([below](#-same-gpu-av1gpu-vs-nvenc)). JPEG input is decoded on the GPU too, so a whole
-batch of images stays in GPU memory from the JPEG bitstream to the finished AVIF bytes.
+The following production figures, charts and comparisons come from the upstream CUDA encoder. Its mode search, reconstruction and entropy coding use NVIDIA compute cores, and its JPEG input path supports nvJPEG.
 
 It was built for [Bellazon](https://www.bellazon.com), a forum with more than **15 million photos**:
 32 million files with their thumbnails, 50 trillion pixels and 8.9 TB of originals. On one 70 W card
@@ -320,10 +313,10 @@ suite keeps checking it (see [Correctness](#-correctness)).
 
 ## 🚦 Status
 
-av1gpu is a working encoder that runs in production on Bellazon. It is also a young, single-developer
+The upstream CUDA encoder runs in production on Bellazon. It is also a young, single-developer
 project. Before you rely on it, note:
 
-- **It has been tested on three GPU models:** the RTX PRO 2000 Blackwell it was developed on (compute
+- **Upstream CUDA hardware validation:** the RTX PRO 2000 Blackwell it was developed on (compute
   capability 12.0), an NVIDIA L4 (8.9, on AWS; see [docs/RESULTS.md](docs/RESULTS.md#nvidia-l4-aws-g64xlarge)) and
   an RTX PRO 4500 Blackwell (12.0, on AWS), which wrote the same bytes as the L4 for all 5,679 files of the v0.9.0
   release check. A contributor's speed run on a GeForce RTX 5090 (12.0) gave byte-identical output too
@@ -343,7 +336,9 @@ project. Before you rely on it, note:
 
 ## 📦 Download
 
-Each [release](https://github.com/maddog107/av1gpu/releases) has four builds, each with a `.sha256`. Take the
+For AMD GPUs, [build the HIP backend from source](docs/GPU_BACKENDS.md).
+
+Each upstream CUDA [release](https://github.com/maddog107/av1gpu/releases) has four builds, each with a `.sha256`. Take the
 CUDA 13 build for your system unless your NVIDIA driver is older than 580:
 
 | File | Built with | NVIDIA driver |
@@ -366,6 +361,8 @@ result is then kept in the CUDA compute cache. That cache holds 1 GB by default 
 programs, so give av1gpu its own, e.g. `CUDA_CACHE_PATH=~/.cache/av1gpu-cuda CUDA_CACHE_MAXSIZE=4294967296`.
 
 ## 🛠️ Building
+
+For ROCm/HIP, follow the [GPU backend guide](docs/GPU_BACKENDS.md). The instructions below cover CUDA.
 
 On Linux you need CUDA 12.0 or newer (12.8 or newer to target Blackwell), CMake 3.24 or newer, a C++17
 compiler, and libjpeg(-turbo), libpng and libwebp development packages. For Windows, see
