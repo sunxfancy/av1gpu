@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ubuntu: ["22.04", "24.04"]
+        ubuntu: ["24.04"]
         rocm: ["6.3.4", "7.2.1"]
         compiler: [amdclang]
         include:
@@ -51,16 +51,6 @@ jobs:
           python3 -m venv /tmp/cmake-env
           /tmp/cmake-env/bin/pip install cmake==3.31.6
           echo /tmp/cmake-env/bin >> "$GITHUB_PATH"
-      # Jammy ships dav1d 0.9.2, which disagrees with aomdec on 10-bit fuzz cases.
-      - name: Build the reference decoder on Ubuntu 22.04
-        if: matrix.ubuntu == '22.04'
-        run: |
-          apt-get install -y git nasm
-          /tmp/cmake-env/bin/pip install meson==1.4.2
-          git clone --depth 1 --branch 1.4.3 https://github.com/videolan/dav1d.git /tmp/dav1d
-          /tmp/cmake-env/bin/meson setup /tmp/dav1d/build /tmp/dav1d --default-library=static -Denable_tests=false
-          ninja -C /tmp/dav1d/build install
-          /usr/local/bin/dav1d --version
       - name: Install upstream LLVM Clang for HIP
         if: matrix.compiler == 'clang-23'
         shell: bash
