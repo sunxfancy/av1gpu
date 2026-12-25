@@ -30,12 +30,17 @@ jobs:
       fail-fast: false
       matrix:
         ubuntu: ["22.04", "24.04"]
-        rocm: ["7.1.1", "7.2.1"]
+        rocm: ["6.3.4", "7.2.1"]
         compiler: [amdclang]
         include:
+          - rocm: "6.3.4"
+            arch: gfx1100
+          - rocm: "7.2.1"
+            arch: gfx1201
           - ubuntu: "24.04"
             rocm: "7.2.1"
             compiler: clang-23
+            arch: gfx1201
     container: rocm/dev-ubuntu-${{ matrix.ubuntu }}:${{ matrix.rocm }}-complete
     steps:
       - uses: actions/checkout@v4
@@ -46,6 +51,16 @@ jobs:
           python3 -m venv /tmp/cmake-env
           /tmp/cmake-env/bin/pip install cmake==3.31.6
           echo /tmp/cmake-env/bin >> "$GITHUB_PATH"
+      # Jammy ships dav1d 0.9.2, which disagrees with aomdec on 10-bit fuzz cases.
+      - name: Build the reference decoder on Ubuntu 22.04
+        if: matrix.ubuntu == '22.04'
+        run: |
+          apt-get install -y git nasm
+          /tmp/cmake-env/bin/pip install meson==1.4.2
+          git clone --depth 1 --branch 1.4.3 https://github.com/videolan/dav1d.git /tmp/dav1d
+          /tmp/cmake-env/bin/meson setup /tmp/dav1d/build /tmp/dav1d --default-library=static -Denable_tests=false
+          ninja -C /tmp/dav1d/build install
+          /usr/local/bin/dav1d --version
       - name: Install upstream LLVM Clang for HIP
         if: matrix.compiler == 'clang-23'
         shell: bash
@@ -57,10 +72,10 @@ jobs:
           apt-get install -y clang-23 lld-23
           /usr/bin/clang++-23 --version
           echo 'HIPCXX=/usr/bin/clang++-23' >> "$GITHUB_ENV"
-          echo 'HIPFLAGS=--rocm-path=/opt/rocm' >> "$GITHUB_ENV"
-      - name: Compile the encoder and tests for RDNA 4
+          echo "HIPFLAGS=--rocm-path=/opt/rocm -resource-dir=$(/opt/rocm/llvm/bin/clang -print-resource-dir)" >> "$GITHUB_ENV"
+      - name: Compile the encoder and tests for ${{ matrix.arch }}
         run: |
-          cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=HIP -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_BUILD_TYPE=Release -DAV1GPU_TESTS=ON
+          cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=HIP -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_BUILD_TYPE=Release -DAV1GPU_TESTS=ON
           if [ -n "${HIPCXX:-}" ]; then test "$(sed -n 's/^CMAKE_HIP_COMPILER:[^=]*=//p' build/CMakeCache.txt)" = "$HIPCXX"; fi
           cmake --build build --parallel 2
       - name: Run host tests and validate the HIP CLI
@@ -87,6 +102,7 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+          toolset: "14.4"
       - name: Install ROCm development files
         shell: pwsh
         run: |
