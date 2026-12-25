@@ -6,10 +6,31 @@
 // every staged block to its destination.
 #ifndef GP_PINNED_H
 #define GP_PINNED_H
-#include <cuda_runtime.h>
+#include "av1g/gpu_runtime.h"
 #include <cstring>
 #include <mutex>
 #include <vector>
+
+#if defined(AV1GPU_USE_HIP)
+#define GP_PINNED_HOST_FREE hipHostFree
+#define GP_PINNED_HOST_MALLOC hipHostMalloc
+#define GP_PINNED_HOST_MALLOC_DEFAULT hipHostMallocDefault
+#define GP_PINNED_MEMCPY_ASYNC hipMemcpyAsync
+#define GP_PINNED_MEMCPY_DEVICE_TO_HOST hipMemcpyDeviceToHost
+#define GP_PINNED_MEMCPY2DASYNC hipMemcpy2DAsync
+#define GP_PINNED_STREAM_SYNCHRONIZE hipStreamSynchronize
+#define GP_PINNED_SUCCESS hipSuccess
+#else
+#define GP_PINNED_HOST_FREE cudaFreeHost
+#define GP_PINNED_HOST_MALLOC cudaHostAlloc
+#define GP_PINNED_HOST_MALLOC_DEFAULT cudaHostAllocDefault
+#define GP_PINNED_MEMCPY_ASYNC cudaMemcpyAsync
+#define GP_PINNED_MEMCPY_DEVICE_TO_HOST cudaMemcpyDeviceToHost
+#define GP_PINNED_MEMCPY2DASYNC cudaMemcpy2DAsync
+#define GP_PINNED_STREAM_SYNCHRONIZE cudaStreamSynchronize
+#define GP_PINNED_SUCCESS cudaSuccess
+#endif
+
 
 // buffers of threads that exited, freed by gp_pinned_free_exited() once no other thread has GPU work: the first
 // encoder thread to finish a batch run freed its buffer while the others still encoded (nsys, L4: a 0.46 s
@@ -25,7 +46,7 @@ inline GpPinnedExited &gp_pinned_exited() {
 inline void gp_pinned_free_exited() {
     GpPinnedExited &e = gp_pinned_exited();
     std::lock_guard<std::mutex> lk(e.mu);
-    for (uint8_t *q : e.bufs) cudaFreeHost(q);
+    for (uint8_t *q : e.bufs) GP_PINNED_HOST_FREE(q);
     e.bufs.clear();
 }
 
@@ -44,7 +65,7 @@ struct GpPinnedStage {
         e.bufs.insert(e.bufs.end(), retired.begin(), retired.end());
     }
     // returns non-zero on CUDA error
-    int stage(void *dst, const void *src, size_t n, cudaStream_t st) {
+    int stage(void *dst, const void *src, size_t n, av1g_gpu_stream st) {
         if (!n) return 0;
         const size_t need = ((used + 255) & ~(size_t)255) + n;
         if (need > cap) {
@@ -53,16 +74,16 @@ struct GpPinnedStage {
             while (nc < n + 256) nc *= 2;
             if (p) retired.push_back(p);
             p = nullptr; cap = 0;
-            if (cudaHostAlloc((void **)&p, nc, cudaHostAllocDefault) != cudaSuccess) return 1;
+            if (GP_PINNED_HOST_MALLOC((void **)&p, nc, GP_PINNED_HOST_MALLOC_DEFAULT) != GP_PINNED_SUCCESS) return 1;
             cap = nc;
         }
         used = (used + 255) & ~(size_t)255;
-        if (cudaMemcpyAsync(p + used, src, n, cudaMemcpyDeviceToHost, st) != cudaSuccess) return 1;
+        if (GP_PINNED_MEMCPY_ASYNC(p + used, src, n, GP_PINNED_MEMCPY_DEVICE_TO_HOST, st) != GP_PINNED_SUCCESS) return 1;
         items.push_back({dst, used, n});
         used += n;
         return 0;
     }
-    int stage2d(void *dst, size_t dpitch, const void *src, size_t spitch, size_t w, size_t h, cudaStream_t st) {
+    int stage2d(void *dst, size_t dpitch, const void *src, size_t spitch, size_t w, size_t h, av1g_gpu_stream st) {
         // packed rows (dpitch == w) only: one staged block
         if (dpitch != w) return 1;
         if (!w || !h) return 0;
@@ -74,18 +95,18 @@ struct GpPinnedStage {
             while (nc < n + 256) nc *= 2;
             if (p) retired.push_back(p);
             p = nullptr; cap = 0;
-            if (cudaHostAlloc((void **)&p, nc, cudaHostAllocDefault) != cudaSuccess) return 1;
+            if (GP_PINNED_HOST_MALLOC((void **)&p, nc, GP_PINNED_HOST_MALLOC_DEFAULT) != GP_PINNED_SUCCESS) return 1;
             cap = nc;
         }
         used = (used + 255) & ~(size_t)255;
-        if (cudaMemcpy2DAsync(p + used, w, src, spitch, w, h, cudaMemcpyDeviceToHost, st) != cudaSuccess) return 1;
+        if (GP_PINNED_MEMCPY2DASYNC(p + used, w, src, spitch, w, h, GP_PINNED_MEMCPY_DEVICE_TO_HOST, st) != GP_PINNED_SUCCESS) return 1;
         items.push_back({dst, used, n});
         used += n;
         return 0;
     }
-    int flush(cudaStream_t st) {
+    int flush(av1g_gpu_stream st) {
         if (items.empty()) { used = 0; return 0; }
-        if (cudaStreamSynchronize(st) != cudaSuccess) return 1;
+        if (GP_PINNED_STREAM_SYNCHRONIZE(st) != GP_PINNED_SUCCESS) return 1;
         for (const Item &it : items) memcpy(it.dst, p + it.off, it.n);
         items.clear();
         used = 0;
@@ -97,4 +118,12 @@ inline GpPinnedStage &gp_pinned() {
     static thread_local GpPinnedStage s;
     return s;
 }
+#undef GP_PINNED_HOST_FREE
+#undef GP_PINNED_HOST_MALLOC
+#undef GP_PINNED_HOST_MALLOC_DEFAULT
+#undef GP_PINNED_MEMCPY_ASYNC
+#undef GP_PINNED_MEMCPY_DEVICE_TO_HOST
+#undef GP_PINNED_MEMCPY2DASYNC
+#undef GP_PINNED_STREAM_SYNCHRONIZE
+#undef GP_PINNED_SUCCESS
 #endif

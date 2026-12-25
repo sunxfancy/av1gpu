@@ -37,7 +37,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <cuda_runtime_api.h>
+#include "av1g/gpu_runtime.h"
 #include "av1g/decisions.h"
 
 #ifdef __cplusplus
@@ -81,14 +81,14 @@ typedef struct av1f_lf_result {
 size_t av1f_lf_scratch_size(const av1g_frame_params *fp, const av1f_lf_opts *o);
 int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_blocks, uint32_t n_blocks, uint8_t *const d_recon[3],
                    const int recon_stride[3], const uint8_t *const d_src[3], const int src_stride[3], const av1f_lf_opts *o,
-                   av1f_lf_result *res, int8_t *d_sb_cdef_idx, void *d_scratch, cudaStream_t stream);
+                   av1f_lf_result *res, int8_t *d_sb_cdef_idx, void *d_scratch, av1g_gpu_stream stream);
 
 /* Same search, fully asynchronous: no host synchronisation, no timers; the result struct is written
  * to DEVICE memory (d_res, sizeof(av1f_lf_result)); copy it after your own sync.  Identical decisions
  * (tests/lfsearch_async_check via py/check_gpu_tools.py --async). */
 int av1f_lf_search_async(const av1g_frame_params *fp, const av1g_block *d_blocks, uint32_t n_blocks, uint8_t *const d_recon[3],
                          const int recon_stride[3], const uint8_t *const d_src[3], const int src_stride[3], const av1f_lf_opts *o,
-                         av1f_lf_result *d_res, int8_t *d_sb_cdef_idx, void *d_scratch, cudaStream_t stream);
+                         av1f_lf_result *d_res, int8_t *d_sb_cdef_idx, void *d_scratch, av1g_gpu_stream stream);
 /* The same with av1core's post-filter maps in d_pf_scratch (av1g_gpu_pf_scratch_size(fp) bytes, the frame's own):
  * on return they hold the frame's Skips / LoopfilterTxSizes and, when the result enables CDEF, the CDEF directions of
  * the deblocked frame, so CDEF can be applied with av1g_gpu_pf_attach (fp with the chosen strengths), cdefIdx =
@@ -96,7 +96,7 @@ int av1f_lf_search_async(const av1g_frame_params *fp, const av1g_block *d_blocks
 int av1f_lf_search_async_pf(const av1g_frame_params *fp, const av1g_block *d_blocks, uint32_t n_blocks, uint8_t *const d_recon[3],
                             const int recon_stride[3], const uint8_t *const d_src[3], const int src_stride[3],
                             const av1f_lf_opts *o, av1f_lf_result *d_res, int8_t *d_sb_cdef_idx, void *d_scratch,
-                            void *d_pf_scratch, cudaStream_t stream);
+                            void *d_pf_scratch, av1g_gpu_stream stream);
 
 /* Preset selection on caller-supplied per-SB cost tables (e.g. a perceptual loss instead of SSE):
  * d_my / d_muv: [nsb][nc] uint32 costs of nc luma / chroma strengths (any per-SB constant offset is
@@ -111,7 +111,7 @@ typedef struct av1f_cdef_sel {
 } av1f_cdef_sel;
 int av1f_cdef_select_tables(const uint32_t *d_my, const uint32_t *d_muv, int nc, int nsb, const int8_t *d_active, int nact, int mono,
                             int max_bits, int refine, int prune_k, double lambda, av1f_cdef_sel *out, int8_t *d_sb_idx,
-                            cudaStream_t stream);
+                            av1g_gpu_stream stream);
 
 static inline av1f_lf_opts av1f_lf_opts_default(void) {
     av1f_lf_opts o = {AV1F_LF_FROM_Q, -1, AV1F_CDEF_AOM, 3, 1.0f, 4, -1, AV1F_DIST_SSE, 58.5f, 16};

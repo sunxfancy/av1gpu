@@ -19,9 +19,107 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build dav1d aom-tools
-      - run: cmake -S . -B build -G Ninja -DAV1GPU_CUDA=OFF
+      - run: cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=CPU
       - run: cmake --build build
       - run: build/av1g_fuzz --seed 1 --count 1000 --quiet
+
+  hip-linux:
+    name: HIP / Ubuntu ${{ matrix.ubuntu }} / ROCm ${{ matrix.rocm }} / ${{ matrix.compiler }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["24.04"]
+        rocm: ["6.3.4", "7.2.1"]
+        compiler: [amdclang]
+        include:
+          - rocm: "6.3.4"
+            arch: gfx1100
+          - rocm: "7.2.1"
+            arch: gfx1201
+          - ubuntu: "24.04"
+            rocm: "7.2.1"
+            compiler: clang-23
+            arch: gfx1201
+    container: rocm/dev-ubuntu-${{ matrix.ubuntu }}:${{ matrix.rocm }}-complete
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools and reference decoders
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ninja-build pkg-config python3-venv libjpeg-dev libpng-dev libwebp-dev dav1d aom-tools
+          python3 -m venv /tmp/cmake-env
+          /tmp/cmake-env/bin/pip install cmake==3.31.6
+          echo /tmp/cmake-env/bin >> "$GITHUB_PATH"
+      - name: Install upstream LLVM Clang for HIP
+        if: matrix.compiler == 'clang-23'
+        shell: bash
+        run: |
+          apt-get install -y ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' > /etc/apt/sources.list.d/llvm.list
+          apt-get update
+          apt-get install -y clang-23 lld-23
+          /usr/bin/clang++-23 --version
+          echo 'HIPCXX=/usr/bin/clang++-23' >> "$GITHUB_ENV"
+          echo "HIPFLAGS=--rocm-path=/opt/rocm -resource-dir=$(/opt/rocm/llvm/bin/clang -print-resource-dir)" >> "$GITHUB_ENV"
+      - name: Compile the encoder and tests for ${{ matrix.arch }}
+        run: |
+          cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=HIP -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=${{ matrix.arch }} -DCMAKE_BUILD_TYPE=Release -DAV1GPU_TESTS=ON
+          if [ -n "${HIPCXX:-}" ]; then test "$(sed -n 's/^CMAKE_HIP_COMPILER:[^=]*=//p' build/CMakeCache.txt)" = "$HIPCXX"; fi
+          cmake --build build --parallel 2
+      - name: Run host tests and validate the HIP CLI
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^(fuzz_dav1d_aomdec|fuzz_lossless|avif_alpha|help_lists_options)$'
+
+  hip-windows:
+    name: HIP / windows-2025 / ROCm ${{ matrix.release }}
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release: "7.2"
+            wheel: "7.2.0.dev0"
+          - release: "7.2.1"
+            wheel: "7.2.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.4"
+      - name: Install ROCm development files
+        shell: pwsh
+        run: |
+          $url = "https://repo.radeon.com/rocm/windows/rocm-rel-${{ matrix.release }}"
+          $version = "${{ matrix.wheel }}"
+          python -m pip install --no-cache-dir --no-deps "$url/rocm_sdk_core-$version-py3-none-win_amd64.whl" "$url/rocm_sdk_devel-$version-py3-none-win_amd64.whl"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python .github/scripts/prepare-hip-sdk.py "$env:RUNNER_TEMP/rocm"
+      - name: Build and check the installed CLI
+        shell: pwsh
+        run: |
+          $sdk = "$env:RUNNER_TEMP/rocm".Replace('\', '/')
+          $env:ROCM_PATH = $env:HIP_PATH = $sdk
+          $env:HIP_PLATFORM = 'amd'
+          $env:HIP_DEVICE_LIB_PATH = "$sdk/lib/llvm/amdgcn/bitcode"
+          $env:PATH = "$sdk/bin;$sdk/lib/llvm/bin;$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin;$env:PATH"
+          vcpkg install libjpeg-turbo:x64-windows libpng:x64-windows libwebp:x64-windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_ARCHITECTURES=gfx1201 `
+            -DCMAKE_HIP_PLATFORM=amd -DCMAKE_C_COMPILER=amdclang -DCMAKE_CXX_COMPILER=amdclang++ `
+            "-DCMAKE_HIP_COMPILER=$sdk/lib/llvm/bin/amdclang++.exe" "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$sdk" `
+            "-DCMAKE_HIP_FLAGS=--rocm-path=$sdk --rocm-device-lib-path=$env:HIP_DEVICE_LIB_PATH" `
+            "-DCMAKE_PREFIX_PATH=$sdk;$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --target av1gpu --parallel 2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --install build --prefix stage
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/help_test.py --bin stage/bin/av1gpu.exe --source encoder/apps/av1gpu_hip.cpp
 
   # the CUDA encoder must compile with the oldest and newest supported toolkits (no GPU on the runners); the CUDA
   # jobs compile through ccache (.github/actions/ccache), so a push that leaves a file alone gets its object from
@@ -93,7 +191,7 @@ jobs:
           - cuda: "13.4.3"
             archs: "75"
     name: windows-build (CUDA ${{ matrix.cuda }})
-    runs-on: windows-2022
+    runs-on: windows-2025
     defaults:
       run:
         shell: pwsh
@@ -101,6 +199,10 @@ jobs:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build-deps\vcpkg-archives
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.4"
       - uses: actions/cache@v4
         with:
           path: build-deps/vcpkg-archives
@@ -108,7 +210,7 @@ jobs:
           restore-keys: vcpkg-x64-windows-static-
       - uses: ./.github/actions/ccache
         with:
-          key: ccache-windows-2022-cuda${{ matrix.cuda }}-${{ matrix.archs }}-msvc
+          key: ccache-windows-2025-cuda${{ matrix.cuda }}-${{ matrix.archs }}-msvc
       - run: ./tools/windows/build.ps1 -Archs "${{ matrix.archs }}" -CudaVersion ${{ matrix.cuda }} -Jobs 2 -Ccache
       - run: ccache -sv; ccache --evict-older-than "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$env:CCACHE_T0)s"
       - run: build/av1gpu.exe --help

@@ -24,7 +24,7 @@
 #define AV1F_VARBOOST_GPU_H
 
 #include <stdint.h>
-#include <cuda_runtime.h>
+#include "av1g/gpu_runtime.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,16 +50,16 @@ static inline uint32_t av1f_vb_num_sbs(int width, int height) {
 }
 
 /* d_luts: 256 x 1024 bytes, entry [base][var] = SB qindex for variance var < 1024 (8-bit / bit_depth q tables). */
-int av1f_vb_build_luts(uint8_t *d_luts, int deltaq_strength_pct, cudaStream_t stream);
-int av1f_vb_build_luts_bd(uint8_t *d_luts, int deltaq_strength_pct, int bit_depth, cudaStream_t stream);
+int av1f_vb_build_luts(uint8_t *d_luts, int deltaq_strength_pct, av1g_gpu_stream stream);
+int av1f_vb_build_luts_bd(uint8_t *d_luts, int deltaq_strength_pct, int bit_depth, av1g_gpu_stream stream);
 
 /* n images (descriptors in DEVICE memory), total_sbs = sum of SB counts.  d_sb_var/d_sb_target may
  * be NULL.  Returns 0 or a cudaError_t. */
 int av1f_varboost(const av1f_vb_desc *d_desc, int n, uint32_t total_sbs, const uint8_t *d_luts, int order,
-                  uint32_t *d_sb_var, uint8_t *d_sb_target, uint8_t *d_sb_qindex, cudaStream_t stream);
+                  uint32_t *d_sb_var, uint8_t *d_sb_target, uint8_t *d_sb_qindex, av1g_gpu_stream stream);
 /* bit_depth: of every descriptor (8 or 10); av1f_varboost = bit_depth 8 */
 int av1f_varboost_bd(const av1f_vb_desc *d_desc, int n, uint32_t total_sbs, const uint8_t *d_luts, int order, int bit_depth,
-                     uint32_t *d_sb_var, uint8_t *d_sb_target, uint8_t *d_sb_qindex, cudaStream_t stream);
+                     uint32_t *d_sb_var, uint8_t *d_sb_target, uint8_t *d_sb_qindex, av1g_gpu_stream stream);
 
 /* Host convenience (tests / Python): one image from HOST memory; plane must cover the SB grid. */
 int av1f_varboost_host(const uint8_t *y, int pitch, int width, int height, int base_q_idx, int tile_cols_log2,

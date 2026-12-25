@@ -2,7 +2,7 @@
 #ifndef GP_PIPELINE_H
 #define GP_PIPELINE_H
 
-#include <cuda_runtime.h>
+#include "av1g/gpu_runtime.h"
 #include <stdint.h>
 #include <string>
 #include <utility>
@@ -200,14 +200,14 @@ public:
     // dev != NULL: the DecisionRecords stay on the GPU (ownership passes to dev; consume with gp_entropy_dev,
     // free with gp_dev_records_free); out[i] then only has fp (+ recon if wanted).
     int encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> &out, GpTimes &t, std::string &err,
-               cudaStream_t st = 0, GpDevRecords *dev = nullptr);
+               av1g_gpu_stream st = 0, GpDevRecords *dev = nullptr);
     const GpConfig &config() const { return cfg_; }
 
 private:
     GpConfig cfg_;
-    cudaEvent_t ev_[9];
-    cudaEvent_t evx_[2];
-    cudaStream_t hiSt_ = nullptr;   // high-priority stream for the wavefront
+    av1g_gpu_event ev_[9];
+    av1g_gpu_event evx_[2];
+    av1g_gpu_stream hiSt_ = nullptr;   // high-priority stream for the wavefront
     uint8_t *vbLuts_ = nullptr;
     uint8_t *vbLuts10_ = nullptr;   // variance-boost LUTs with libaom's 10-bit q tables
 };
@@ -224,7 +224,7 @@ void gp_warn_dp_net(const char *what, unsigned long long n);
 // (Y10 = round(Y8 * 1023 / 255), C10 = round((C8 - 128) * 1023 / 255) + 512, libavif's full-range mapping).  One
 // device allocation on st for all of them is returned in *buf (NULL if nothing was converted); free it with
 // cudaFreeAsync(*buf, st) after the encode.  The source planes must stay valid until the work on st is done.
-int gp_frames_to_10bit(std::vector<GpFrameIn> &frames, cudaStream_t st, uint8_t **buf, std::string &err);
+int gp_frames_to_10bit(std::vector<GpFrameIn> &frames, av1g_gpu_stream st, uint8_t **buf, std::string &err);
 
 // Output size of a W x H source: the crop (clipped to the image, as ImageMagick's -crop), then ImageMagick's
 // -resize 'WxH>' geometry (scale = min(maxW / w, maxH / h) if it is < 1, each side max(1, floor(side * scale + 0.5))).
@@ -249,7 +249,7 @@ bool gp_parse_resize(const char *v, GpXform &x, std::string *why = nullptr);
 // the plain filter's value where the weighted alpha is below half a step (nothing visible).  The new planes share one
 // device allocation on st returned in *buf (NULL if none); free it like gp_frames_to_10bit's.  A crop outside a frame
 // is an error.
-int gp_frames_transform(std::vector<GpFrameIn> &frames, const std::vector<GpXform> &xf, int outDepth, cudaStream_t st,
+int gp_frames_transform(std::vector<GpFrameIn> &frames, const std::vector<GpXform> &xf, int outDepth, av1g_gpu_stream st,
                         uint8_t **buf, std::string &err, const std::vector<GpFrameIn> *alpha = nullptr);
 
 // --trim: measure frames[i] inside its crop xf[i] (frames with W = 0 are left alone; alpha: optional, per frame its alpha
@@ -261,11 +261,11 @@ struct GpTrimReport {
     int x0 = 0, y0 = 0, w = 0, h = 0;   // the window measured (source pixels)
     GpTrimBox box{};                     // the measurement, window coordinates
 };
-int gp_frames_trim(const std::vector<GpFrameIn> &frames, std::vector<GpXform> &xf, const GpTrim &t, cudaStream_t st,
+int gp_frames_trim(const std::vector<GpFrameIn> &frames, std::vector<GpXform> &xf, const GpTrim &t, av1g_gpu_stream st,
                    std::vector<int> &verdict, std::string &err, const std::vector<GpFrameIn> *alpha = nullptr,
                    std::vector<GpTrimReport> *report = nullptr);
 // --identify-chroma: measure chroma_p99 and chroma_max across each frame on st (monochrome frames: 0, 0).
-int gp_frames_chroma(const std::vector<GpFrameIn> &frames, cudaStream_t st, std::vector<GpChroma> &chroma,
+int gp_frames_chroma(const std::vector<GpFrameIn> &frames, av1g_gpu_stream st, std::vector<GpChroma> &chroma,
                      std::string &err);
 // --identify: one JSON line (no newline) for the source path of W x H with EXIF orientation: its size, optional
 // chroma_p99 / chroma_max (--identify-chroma, NULL when off), and with --trim (trim: the conditions; r: the
@@ -276,12 +276,12 @@ std::string gp_identify_json(const std::string &path, int W, int H, int orientat
 
 // --auto-level / --level / --gamma / --negate: frames[i] changed in place on st (--auto-level measures inside xf[i]'s
 // crop, then waits for st).  -1: a CUDA error (err).
-int gp_frames_tone(std::vector<GpFrameIn> &frames, const std::vector<GpXform> &xf, const GpTone &t, cudaStream_t st,
+int gp_frames_tone(std::vector<GpFrameIn> &frames, const std::vector<GpXform> &xf, const GpTone &t, av1g_gpu_stream st,
                    std::string &err);
 
 // --grayscale: colour frames of `frames` made monochrome in place on st (the Y plane rewritten with the gray of each
 // pixel, GpGray method; Rec601Luma on BT.601 YCbCr planes keeps the Y plane as it is).  Monochrome frames are left alone.
-void gp_frames_gray(std::vector<GpFrameIn> &frames, int method, cudaStream_t st);
+void gp_frames_gray(std::vector<GpFrameIn> &frames, int method, av1g_gpu_stream st);
 
 // Entropy coding.  CPU: av1core's writer (av1g_encode, bitstream only).  GPU: av1core GPU entropy
 // (symbolize + od_ec on the GPU) + OBU assembly.  Both produce identical bytes.

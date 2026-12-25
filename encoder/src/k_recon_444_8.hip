@@ -1,0 +1,21 @@
+// closed-loop reconstruction kernel: the 8-bit 4:4:4 instantiation (one per translation unit, see k_recon.cu).
+#include "kernels.h"
+#include "dev_common.hiph"
+#include "k_recon.hiph"
+
+GP_DEFINE_TABLE_UPLOAD(gp_upload_tables_recon_444_8)
+uint32_t gp_recon_persist_grid(const void *fn, uint32_t maxW, uint32_t total);
+
+void gp_launch_recon_444_8(const GpBatch &B, const GpParams &P, const uint32_t *dSbList, uint32_t n, hipStream_t st) {
+    k_recon<0, 8><<<n, RC_NT, 0, st>>>(B, P, dSbList);
+}
+void gp_launch_recon_persist_444_8(const GpBatch &B, const GpParams &P, const GpReconWaveQ &Q, uint32_t maxW, hipStream_t st) {
+    const uint32_t grid = gp_recon_persist_grid(reinterpret_cast<const void *>(k_recon_persist<0, 8>), maxW, Q.total);
+    k_recon_persist<0, 8><<<grid, RC_NT, 0, st>>>(B, P, Q);
+}
+size_t gp_recon_444_8_local_bytes() {
+    hipFuncAttributes a, ap;
+    const size_t s0 = hipFuncGetAttributes(&a, reinterpret_cast<const void *>(k_recon<0, 8>)) == hipSuccess ? a.localSizeBytes : 0;
+    const size_t s1 = hipFuncGetAttributes(&ap, reinterpret_cast<const void *>(k_recon_persist<0, 8>)) == hipSuccess ? ap.localSizeBytes : 0;
+    return s0 > s1 ? s0 : s1;
+}

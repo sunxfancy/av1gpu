@@ -29,7 +29,7 @@
 
 ## ⚡ Overview
 
-A CUDA encoder for AV1 still images that writes AVIF. Mode search, partitioning, reconstruction,
+av1gpu writes AV1 still images in AVIF containers using CUDA or ROCm/HIP. On the CUDA backend, mode search, partitioning, reconstruction,
 loop-filter decisions and entropy coding all run on the GPU's general-purpose CUDA cores. It does not
 use NVENC, the GPU's fixed-function video encoder, which on the same card is 22× slower and makes about 26 %
 bigger files ([below](#-same-gpu-av1gpu-vs-nvenc)). JPEG input is decoded on the GPU too, so a whole
@@ -63,6 +63,11 @@ The recording was made with v0.6.0 and includes CUDA start-up; on longer batches
 below (v0.13.0).
 
 ## 📊 Results
+
+**Windows ROCm sample.** On a Radeon AI PRO R9700 with ROCm 7.2.1, four images
+(3.58 MP total, quality 60) took 1.09 s end to end, the median of three batch runs.
+The AVIF files were 53–82% smaller than their JPEG or PNG inputs. The NVIDIA benchmarks below use a different dataset.
+
 
 Measured with av1gpu v0.13.0 on an AWS g6.4xlarge (NVIDIA L4, AMD EPYC 7R13 with 16 vCPUs) with 100 public
 [Open Images](https://storage.googleapis.com/openimages/web/index.html) photos from 0.18 to 24 MP, against
@@ -318,6 +323,13 @@ suite keeps checking it (see [Correctness](#-correctness)).
 
 ## 🚦 Status
 
+The HIP backend was tested on Windows with a Radeon AI PRO R9700. Four images decoded
+with dav1d and libaom matched the encoder's reconstruction byte for byte. Windows HIP
+defaults to CPU entropy coding because GPU entropy coding can intermittently stall under
+WDDM. Mode search, partitioning, reconstruction and filtering run on the GPU.
+Linux HIP and CUDA default to GPU entropy coding. The production notes below describe CUDA.
+
+
 av1gpu is a working encoder that runs in production on Bellazon. It is also a young, single-developer
 project. Before you rely on it, note:
 
@@ -341,7 +353,9 @@ project. Before you rely on it, note:
 
 ## 📦 Download
 
-Each [release](https://github.com/maddog107/av1gpu/releases) has four builds, each with a `.sha256`. Take the
+For AMD GPUs, [build the HIP backend from source](docs/GPU_BACKENDS.md).
+
+Each upstream CUDA [release](https://github.com/maddog107/av1gpu/releases) has four builds, each with a `.sha256`. Take the
 CUDA 13 build for your system unless your NVIDIA driver is older than 580:
 
 | File | Built with | NVIDIA driver |
@@ -364,6 +378,13 @@ result is then kept in the CUDA compute cache. That cache holds 1 GB by default 
 programs, so give av1gpu its own, e.g. `CUDA_CACHE_PATH=~/.cache/av1gpu-cuda CUDA_CACHE_MAXSIZE=4294967296`.
 
 ## 🛠️ Building
+
+CUDA is the default. Select AMD with `-DAV1GPU_BACKEND=HIP` and set
+`CMAKE_HIP_ARCHITECTURES` for your GPU (`gfx1201` for the R9700). Both builds provide
+the same CLI. The CUDA build on this branch was compiled with nvcc 12.8 for `sm_89`
+and checked for CLI startup. See the [CUDA and HIP build guide](docs/GPU_BACKENDS.md)
+for dependencies and Windows commands. The instructions below cover CUDA.
+
 
 On Linux you need CUDA 12.0 or newer (12.8 or newer to target Blackwell), CMake 3.24 or newer, a C++17
 compiler, and libjpeg(-turbo), libpng and libwebp development packages. For Windows, see
@@ -391,7 +412,7 @@ GPU. CMake compiles as many of them at once as the free memory allows (one per 2
 GB or more free, a native Blackwell build took 13 minutes instead of 40. `-DAV1GPU_RECON_JOBS=N` sets the
 number.
 
-`-DAV1GPU_CUDA=OFF` builds just the CPU pieces: the bitstream writer, the AVIF muxer and the fuzz
+`-DAV1GPU_BACKEND=CPU` (formerly `-DAV1GPU_CUDA=OFF`) builds just the CPU pieces: the bitstream writer, the AVIF muxer and the fuzz
 test. That build needs no CUDA toolkit.
 
 **Building with Clang.** Clang can compile the CUDA code instead of nvcc. Tested with Clang 23.1.5 (from
