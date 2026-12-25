@@ -343,6 +343,14 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
             hipGetLastError();   // (only slower)
         }
     }
+    // Keep work submitted to the Windows display GPU short enough for WDDM.
+#ifdef _WIN32
+    constexpr double defaultBatchMp = 4.0, defaultEncodeMp = 4.0;
+    constexpr int defaultEncoders = 1;
+#else
+    constexpr double defaultBatchMp = 16.0, defaultEncodeMp = 48.0;
+    constexpr int defaultEncoders = 3;
+#endif
     const char *bmp = getenv("GP_BATCH_MP");
     // CPU threads scale with the CPUs this process may use (affinity mask, cgroup limit): JPEG parse / CPU entropy
     // decode, PNG / WebP decode and --cpu-entropy writers each get one thread per CPU.  The GPU-side counts (encoders,
@@ -354,7 +362,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
     ic.n_workers = std::max(1, env_int("GP_INGEST_WORKERS", nCpu));
     ic.activity = 0;
     ic.max_inflight = getenv("GP_INGEST_INFLIGHT") ? atoi(getenv("GP_INGEST_INFLIGHT")) : 24;
-    ic.batch_pixels = (int64_t)((bmp ? atof(bmp) : 16.0) * 1e6);
+    ic.batch_pixels = (int64_t)((bmp ? atof(bmp) : defaultBatchMp) * 1e6);
     ic.pinned_bytes = gp_ingest_pinned_bytes(decMaxMp);   // 256 MiB up to 35.6 MP sources
     if (getenv("GP_INGEST_DECODER")) ic.decoder = atoi(getenv("GP_INGEST_DECODER"));   // 1 = CPU entropy decode + GPU IDCT (no nvJPEG/NVJPG)
     if (getenv("GP_INGEST_HWBATCH")) ic.hw_batch = atoi(getenv("GP_INGEST_HWBATCH"));
@@ -460,7 +468,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
     };
     // ---- pipeline: main thread = ingest + GPU decisions/recon (stream es); entropy thread = GPU entropy
     // (av1core GPU entropy, per-thread default stream) + mux + write of the previous batch ----
-    const double targetMp = getenv("GP_ENCODE_MP") ? atof(getenv("GP_ENCODE_MP")) : 48.0;
+    const double targetMp = getenv("GP_ENCODE_MP") ? atof(getenv("GP_ENCODE_MP")) : defaultEncodeMp;
     const int maxImgs = getenv("GP_ENCODE_IMGS") ? atoi(getenv("GP_ENCODE_IMGS")) : 192;
     // --lossless: the first out-of-GPU-memory error also prints how to avoid it (once; failures are handled as before)
     std::atomic<bool> oomHinted{false};
@@ -552,7 +560,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
     };
     // N encoder threads (separate streams/encoders) so one batch's latency-bound wavefront overlaps the
     // next batch's throughput-bound analysis.  Ingest batches are gathered under a lock.
-    const int nEnc = std::max(1, env_int("GP_ENCODERS", 3));
+    const int nEnc = std::max(1, env_int("GP_ENCODERS", defaultEncoders));
     // ingest batches one encoder may hold; at least 1, or with GP_ENCODERS >= GP_INGEST_INFLIGHT no encoder took any
     // and the run never finished
     const int heldMax = std::max(1, ic.max_inflight / (nEnc + 1));
