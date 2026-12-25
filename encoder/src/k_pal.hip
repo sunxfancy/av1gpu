@@ -11,21 +11,22 @@
 
 GP_DEFINE_TABLE_UPLOAD(gp_upload_tables_pal)
 
-template <int BD>
+template <int BD, int Side>
 struct PalSmem {
-    int16_t res[64 * 64];
+    static constexpr int coeffSide = Side < 32 ? Side : 32;
+    int16_t res[Side * Side];
     union {
         uint32_t hist[1 << BD];
-        float tmp[32 * 65];
+        float tmp[coeffSide * (Side + 1)];
     };
-    int16_t q[32 * 32];
-    uint8_t map[64 * 64];
+    int16_t q[coeffSide * coeffSide];
+    uint8_t map[Side * Side];
     uint16_t dv[64], dc[64], col[8];
 };
 
 // block gb of shape bs (one warp)
-template <int BD>
-__device__ __forceinline__ void pal_block(const GpBatch &B, const GpParams &P, int bs, uint32_t gb, PalSmem<BD> &S) {
+template <int BD, int Side>
+__device__ __forceinline__ void pal_block(const GpBatch &B, const GpParams &P, int bs, uint32_t gb, PalSmem<BD, Side> &S) {
     typedef av1g_pixel_t(BD) Px;
     const int lane = threadIdx.x & 31;
     const uint32_t *starts = B.shImgStart + (size_t)bs * (B.nimg + 1);
@@ -121,15 +122,15 @@ struct PalShapes {
     uint32_t start[AV1G_BLOCK_SIZES + 1];
 };
 
-// one launch, a fixed grid that walks every palette shape's blocks: in batches without screen-content frames (the
+// Each grid walks the blocks in one palette size group. In batches without screen-content frames (the
 // detection's flag, set on the GPU) every CTA returns at once.  NW = 2 on wave64 (CDNA) packs two 32-lane tasks
 // into one 64-thread wavefront (44.8 KB LDS < 64 KB) instead of leaving half the wavefront idle.
-template <int BD, int NW>
+template <int BD, int NW, int Side>
 __global__ void __launch_bounds__(NW * 32) k_pal_an(GpBatch B, GpParams P, PalShapes sh) {
-    __shared__ PalSmem<BD> smem[NW];
+    __shared__ PalSmem<BD, Side> smem[NW];
     if (!*B.palAny) return;
     const int warp = threadIdx.x >> 5;
-    PalSmem<BD> &S = smem[warp];
+    PalSmem<BD, Side> &S = smem[warp];
     for (uint32_t g = blockIdx.x * NW + warp; g < sh.start[sh.n]; g += gridDim.x * NW) {
         int k = 0;
         while (g >= sh.start[k + 1]) k++;
@@ -138,29 +139,34 @@ __global__ void __launch_bounds__(NW * 32) k_pal_an(GpBatch B, GpParams P, PalSh
     }
 }
 
+template <int Side, int NW>
+static void launch_pal_group(const GpBatch &B, const GpParams &P, const PalShapes &sh, hipStream_t st, int bd) {
+    if (!sh.n) return;
+    const uint32_t blocks = (sh.start[sh.n] - 1) / NW + 1;
+    const uint32_t grid = std::min(blocks, 2048u);
+    if (bd == 10) k_pal_an<10, NW, Side><<<grid, NW * 32, 0, st>>>(B, P, sh);
+    else k_pal_an<8, NW, Side><<<grid, NW * 32, 0, st>>>(B, P, sh);
+}
+
 void gp_launch_pal_analysis(const GpBatch &B, const GpParams &P, const uint32_t *shTotal, hipStream_t st, int bd) {
     if (!B.oPal || !B.palAny) return;
-    PalShapes sh;
-    sh.n = 0;
-    sh.start[0] = 0;
+    // Small shapes need much less LDS per wave. Keep large transforms in a
+    // separate dispatch so the small-block grid can use its compact scratch.
+    PalShapes small{}, medium{}, large{};
     for (int s = AV1G_BLOCK_8X8; s < AV1G_BLOCK_SIZES; s++) {
         if (!shTotal[s] || !av1g_palette_allowed(s) || (s >= 13 && s <= 15)) continue;
+        const int side4 = std::max(av1g_bw4(s), av1g_bh4(s));
+        PalShapes &sh = side4 <= 4 ? small : (side4 <= 8 ? medium : large);
         sh.bs[sh.n] = s;
         sh.start[sh.n + 1] = sh.start[sh.n] + shTotal[s];
         sh.n++;
     }
-    if (!sh.n) return;
+    launch_pal_group<16, 4>(B, P, small, st, bd);
+    launch_pal_group<32, 2>(B, P, medium, st, bd);
+    if (!large.n) return;
     int dev = 0, ws = 32;
     if (hipGetDevice(&dev) == hipSuccess)
         (void)hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev);
-    if (ws == 64) {
-        const uint32_t blocks = (sh.start[sh.n] + 1u) / 2u;
-        const uint32_t grid = blocks < 2048 ? blocks : 2048;
-        if (bd == 10) k_pal_an<10, 2><<<grid, 64, 0, st>>>(B, P, sh);
-        else k_pal_an<8, 2><<<grid, 64, 0, st>>>(B, P, sh);
-    } else {
-        const uint32_t grid = sh.start[sh.n] < 2048 ? sh.start[sh.n] : 2048;   // the L4 holds 232 of these CTAs at once (4 per SM)
-        if (bd == 10) k_pal_an<10, 1><<<grid, 32, 0, st>>>(B, P, sh);
-        else k_pal_an<8, 1><<<grid, 32, 0, st>>>(B, P, sh);
-    }
+    if (ws == 64) launch_pal_group<64, 2>(B, P, large, st, bd);
+    else launch_pal_group<64, 1>(B, P, large, st, bd);
 }
