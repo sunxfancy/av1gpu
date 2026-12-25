@@ -23,6 +23,19 @@ jobs:
       - run: cmake --build build
       - run: build/av1g_fuzz --seed 1 --count 1000 --quiet
 
+  hip-build:
+    runs-on: ubuntu-24.04
+    container: rocm/dev-ubuntu-24.04:7.2.1-complete
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y cmake ninja-build pkg-config libjpeg-dev libpng-dev libwebp-dev
+      - run: |
+          cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=HIP -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+          build/av1gpu --help
+
   # the CUDA encoder must compile with the oldest and newest supported toolkits (no GPU on the runners); the CUDA
   # jobs compile through ccache (.github/actions/ccache), so a push that leaves a file alone gets its object from
   # the cache (pull requests from main's)
