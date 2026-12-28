@@ -9,12 +9,13 @@
 #include <vector>
 
 namespace {
-void check(bool ok) {
+void checkAt(bool ok, int line, const char *expr) {
     if (!ok) {
-        std::fprintf(stderr, "entropy ownership invariant failed\n");
+        std::fprintf(stderr, "entropy ownership invariant failed at line %d: %s\n", line, expr);
         std::abort();
     }
 }
+#define check(expr) checkAt((expr), __LINE__, #expr)
 
 struct Stream {
     std::atomic<int> released{0};
@@ -91,7 +92,9 @@ void testNoConsumers() {
     for (auto &t : failed) t.join();
     check(!waiting.get() && first == 1);
     check(!q.cancel() && !q.pop(&ts) && s.released == 16);
-    check(!q.push(std::make_unique<Job>(&s)) && s.released == 20);
+    // A rejected push can destroy its by-value owner at the end of the full expression.
+    check(!q.push(std::make_unique<Job>(&s)));
+    check(s.released == 20);
 }
 
 void testRace(bool cancel) {
