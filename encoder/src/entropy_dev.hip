@@ -92,6 +92,7 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
     timing.end = created;
     av1g_gpu::DevResult r;
     std::vector<uint8_t> res;
+    std::vector<uint64_t> off;
     for (int attempt = 0; attempt < 2; attempt++) {
         const size_t need = av1g_gpu::run_batch_device_scratch_bytes(b);
         if (need > scr.bytes) {
@@ -107,6 +108,14 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
         ECK(AV1G_HIP_CHECK(hipEventRecord(timing.start, st)));
         if (av1g_gpu::run_batch_device(b, st, scr.p, need, r, err)) return -1;
         ECK(AV1G_HIP_CHECK(hipEventRecord(timing.end, st)));
+        // Validate host metadata before sizing or staging either download.
+        if (!nF || !r.nTiles || !r.result || !r.bytes ||
+            r.resultBytes != sizeof(av1g_gpu::DevStatus) + (uint64_t(r.nTiles) + 1) * sizeof(uint64_t) ||
+            r.frameTile0.size() != uint64_t(nF) + 1 || r.frameTile0.front() != 0 ||
+            r.frameTile0.back() != r.nTiles || !std::is_sorted(r.frameTile0.begin(), r.frameTile0.end())) {
+            err = "invalid entropy result layout";
+            return -1;
+        }
         res.resize(r.resultBytes);
         {
             GpPinnedStage &PS = gp_pinned();
@@ -114,19 +123,41 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
         }
         av1g_gpu::DevStatus status;
         memcpy(&status, res.data(), sizeof status);
-        if (status.error == av1g_gpu::AV1G_GPU_ERR_SYMBOLS && attempt == 0) {
+        const bool retry = status.error == av1g_gpu::AV1G_GPU_ERR_SYMBOLS && attempt == 0;
+        if (status.error && !retry) {
+            err = "run_batch_device error " + std::to_string(status.error);
+            return -1;
+        }
+        // k_tilerange derives the count from a uint32 prefix sum. A retry
+        // does not produce a usable offset table. Only trust its symbol count.
+        if (!status.symbolCapacity || status.symbols > UINT32_MAX ||
+            (b.symbolCapacity && status.symbolCapacity != b.symbolCapacity) ||
+            status.symbolCapacity / 2 + 256ull * r.nTiles != r.bytesCapacity ||
+            retry != (status.symbols > status.symbolCapacity)) {
+            err = "invalid entropy symbol counters, status " + std::to_string(status.error);
+            return -1;
+        }
+        if (retry) {
             b.symbolCapacity = status.symbols + status.symbols / 8;   // rerun with the exact need (+12 %)
             scr.symbolHint = std::max(scr.symbolHint, b.symbolCapacity);
             continue;
         }
-        if (status.error) { err = "run_batch_device error " + std::to_string(status.error); return -1; }
+        if (status.bytes > r.bytesCapacity || status.bytes > std::vector<uint8_t>().max_size()) {
+            err = "invalid entropy payload size " + std::to_string(status.bytes);
+            return -1;
+        }
+        off.resize(size_t(r.nTiles) + 1);
+        memcpy(off.data(), res.data() + sizeof status, off.size() * sizeof(uint64_t));
+        if (off.front() != 0 || off.back() != status.bytes || !std::is_sorted(off.begin(), off.end())) {
+            err = "invalid entropy tile offsets";
+            return -1;
+        }
         note_trusted_check(b, status);
         break;
     }
     float ms = 0;
     ECK(AV1G_HIP_CHECK(hipEventElapsedTime(&ms, timing.start, timing.end)));
     if (gpuMs) *gpuMs = ms;
-    const uint64_t *off = (const uint64_t *)(res.data() + sizeof(av1g_gpu::DevStatus));
     std::vector<uint8_t> bytes(off[r.nTiles]);
     {
         GpPinnedStage &PS = gp_pinned();
