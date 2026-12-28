@@ -485,9 +485,8 @@ struct Walk {
     __device__ uint32_t pal_at(int r, int c) const { return pg.mPalIdx[(uint64_t)r * F->MiCols + c]; }
 };
 
-// palette colours of one plane (uv 0: Y, 1: U and V), as Encoder::code_palette_colors writes them.  The palette
-// helpers are not inlined: w_block is inlined into the recursive w_partition, whose every level would carry their
-// locals on the stack otherwise (the default 1 KB stack of the lossless path overflowed)
+// Palette colours of one plane (uv 0: Y, 1: U and V), as Encoder::code_palette_colors writes them.
+// Keep the palette helpers out of line to limit the walker's live state.
 template <bool EMIT>
 __device__ __noinline__ void w_pal_colors(const Walk &w, Out<EMIT> &o, int r, int c, int aL, const av1g_palette &p, int uv) {
     const FrameG &F = *w.F;
@@ -685,14 +684,15 @@ __device__ void w_block(Walk &w, int r, int c, int bsize) {
     if (!w.syms) w.itemCount[item] = o.n;
 }
 
+// Return the child size for a split, or -1 after processing a terminal node.
 template <bool LL>
-__device__ void w_partition(Walk &w, int r, int c, int bSize) {
+__device__ __forceinline__ int w_partition_node(Walk &w, int r, int c, int bSize) {
     const FrameG &F = *w.F;
-    if (r >= F.MiRows || c >= F.MiCols) return;
+    if (r >= F.MiRows || c >= F.MiCols) return -1;
     const int half = av1g_bw4(bSize) >> 1, quarter = half >> 1;
     const int hasRows = (r + half) < F.MiRows, hasCols = (c + half) < F.MiCols;
     int p;
-    if (w.cursor >= w.end) { atomicOr(&w.st->error, AV1G_GPU_ERR_ORDER); return; }
+    if (w.cursor >= w.end) { atomicOr(&w.st->error, AV1G_GPU_ERR_ORDER); return -1; }
     if (bSize < AV1G_BLOCK_8X8) {
         p = AV1G_PARTITION_NONE;
     } else {
@@ -713,10 +713,7 @@ __device__ void w_partition(Walk &w, int r, int c, int bSize) {
     case AV1G_PARTITION_NONE: w_block<LL>(w, r, c, sub); break;
     case AV1G_PARTITION_HORZ: w_block<LL>(w, r, c, sub); if (hasRows) w_block<LL>(w, r + half, c, sub); break;
     case AV1G_PARTITION_VERT: w_block<LL>(w, r, c, sub); if (hasCols) w_block<LL>(w, r, c + half, sub); break;
-    case AV1G_PARTITION_SPLIT:
-        w_partition<LL>(w, r, c, sub); w_partition<LL>(w, r, c + half, sub);
-        w_partition<LL>(w, r + half, c, sub); w_partition<LL>(w, r + half, c + half, sub);
-        break;
+    case AV1G_PARTITION_SPLIT: return sub;
     case AV1G_PARTITION_HORZ_A: w_block<LL>(w, r, c, sp); w_block<LL>(w, r, c + half, sp); w_block<LL>(w, r + half, c, sub); break;
     case AV1G_PARTITION_HORZ_B: w_block<LL>(w, r, c, sub); w_block<LL>(w, r + half, c, sp); w_block<LL>(w, r + half, c + half, sp); break;
     case AV1G_PARTITION_VERT_A: w_block<LL>(w, r, c, sp); w_block<LL>(w, r + half, c, sp); w_block<LL>(w, r, c + half, sub); break;
@@ -727,6 +724,34 @@ __device__ void w_partition(Walk &w, int r, int c, int bSize) {
     default:
         for (int i = 0; i < 4; i++) if (i < 3 || c + quarter * 3 < F.MiCols) w_block<LL>(w, r, c + quarter * i, sub);
         break;
+    }
+    return -1;
+}
+
+template <bool LL>
+__device__ __forceinline__ void w_partition(Walk &w, int row, int col) {
+    // Four splits from 64x64 to 4x4. Each byte holds the child size and
+    // the next quadrant (1..3). Visit quadrant 0 immediately on descent.
+    static_assert(AV1G_BLOCK_64X64 < 64, "partition size must fit in six bits");
+    uint32_t stack = 0;
+    int r = row, c = col, size = AV1G_BLOCK_64X64;
+    for (;;) {
+        const int sub = w_partition_node<LL>(w, r, c, size);
+        if (sub >= 0) {
+            if (stack >> 24) { atomicOr(&w.st->error, AV1G_GPU_ERR_ORDER); return; }
+            stack = (stack << 8) | (uint32_t(sub) << 2) | 1u;
+            size = sub;
+            continue;
+        }
+        if (!stack) return;
+        const int quadrant = stack & 3;
+        size = (stack >> 2) & 63;
+        stack = quadrant == 3 ? stack >> 8 : stack + 1;
+        // Recover the parent origin from any descendant, including a
+        // clipped one, by aligning relative to this superblock.
+        const int step = av1g_bw4(size), mask = ~(2 * step - 1);
+        r = row + ((r - row) & mask) + (quadrant >> 1) * step;
+        c = col + ((c - col) & mask) + (quadrant & 1) * step;
     }
 }
 
@@ -765,7 +790,7 @@ __global__ void k_sbsym(const SbG *sbs, uint32_t nSb, const FrameG *frames, cons
     w.cdefDone = 0;
     w.st = st;
     if (sb.firstBlock >= sb.endBlock) { atomicOr(&st->error, AV1G_GPU_ERR_ORDER); return; }
-    w_partition<LL>(w, sb.r, sb.c, AV1G_BLOCK_64X64);
+    w_partition<LL>(w, sb.r, sb.c);
     if (w.cursor != w.end) atomicOr(&st->error, AV1G_GPU_ERR_ORDER);
 }
 
@@ -1700,9 +1725,7 @@ size_t run_batch_device_scratch_bytes(const DevBatch &b) {
     return build_plan(b, P, err) ? 0 : P.total;
 }
 
-// k_sbsym's partition walk is recursive, so its stack need is not known to the driver: k_sbsym (208 bytes) + 5 levels
-// of w_partition (176 each, 128x128 superblocks) + the palette helpers (w_pal_info 152, w_pal_colors 184) = 1,424
-// bytes (ptxas, sm_89), above the default 1 KB.  Raised once, never lowered (the lossy encoder sets more already).
+// Retain the existing stack limit for out-of-line calls, including palette helpers.
 static void ensure_walk_stack() {
     static std::once_flag once;
     std::call_once(once, [] {
