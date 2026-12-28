@@ -1,3 +1,5 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
 // av1gpu CLI: GPU AV1/AVIF still-image encoder.
 //
 //   av1gpu IN OUT.avif [options]             single image
@@ -39,14 +41,8 @@ extern "C" __declspec(dllimport) unsigned int __stdcall timeBeginPeriod(unsigned
 
 // Defaults = the configuration validated in production (avifenc -q 60 equivalent): applied before the
 // command-line options, so any option overrides them; --no-defaults starts from the bare encoder.
-#ifdef _WIN32
-// On WDDM the experimental GPU entropy path can stall waiting on a HIP fence.
-#define GP_DEFAULT_ENTROPY "--cpu-entropy"
-#else
-#define GP_DEFAULT_ENTROPY "--gpu-entropy"
-#endif
 static const char *const kDefaultArgs[] = {"--quality", "60", "--tune", "iq", "--edge-filter", "--preset", "turbo",
-                                           "--small-preset", "base", GP_DEFAULT_ENTROPY};
+                                           "--small-preset", "base", "--gpu-entropy"};
 
 static void usage(FILE *to = stderr) {
     fprintf(to,
@@ -57,7 +53,7 @@ static void usage(FILE *to = stderr) {
             "Input: JPEG (GPU decode), PNG (8 or 16 bits per sample) or WebP (CPU decode).  Output: 8-bit 4:2:0\n"
             "(or monochrome) AVIF, 4:4:4 with --yuv 444, 10-bit with --depth 10, mathematically lossless with --lossless;\n"
             "PNG / WebP transparency as an AVIF alpha item (--alpha-quality, --no-alpha).\n"
-            "Defaults: --quality 60 --tune iq --edge-filter --preset turbo --small-preset base " GP_DEFAULT_ENTROPY "\n"
+            "Defaults: --quality 60 --tune iq --edge-filter --preset turbo --small-preset base --gpu-entropy\n"
             "\n"
             "common options:\n"
             "  --quality Q             0..100, same scale as avifenc -q with tune=iq (default 60 = qindex 120)\n"
@@ -780,11 +776,11 @@ static int run_single(const GpConfig &cfg0, const Opts &o) {
         if (!note.empty()) fprintf(stderr, "%s: %s\n", o.in.c_str(), note.c_str());
         if (decMaxMp > 0 && (double)hp.W * hp.H > decMaxMp * 1e6) { fprintf(stderr, "%s: %s\n", o.in.c_str(), gp_source_refusal(hp.W, hp.H, decMaxMp, &cfg.xform, decMaxMp > encMaxMp).c_str()); return 3; }
         const size_t ys = hp.bytes(0), cs = hp.bytes(1), as = hp.abytes();   // bytes (10-bit: uint16_t samples)
-        if (hipMalloc(&dplanes, ys + 2 * cs + as) != hipSuccess) { fprintf(stderr, "hipMalloc failed\n"); return 1; }
-        hipMemcpy(dplanes, hp.data(0), ys, hipMemcpyHostToDevice);
-        hipMemcpy(dplanes + ys, hp.data(1), cs, hipMemcpyHostToDevice);
-        hipMemcpy(dplanes + ys + cs, hp.data(2), cs, hipMemcpyHostToDevice);
-        if (as) hipMemcpy(dplanes + ys + 2 * cs, hp.adata(), as, hipMemcpyHostToDevice);
+        if (AV1G_HIP_CHECK(hipMalloc(&dplanes, ys + 2 * cs + as)) != hipSuccess) { fprintf(stderr, "hipMalloc failed\n"); return 1; }
+        AV1G_HIP_CHECK(hipMemcpy(dplanes, hp.data(0), ys, hipMemcpyHostToDevice));
+        AV1G_HIP_CHECK(hipMemcpy(dplanes + ys, hp.data(1), cs, hipMemcpyHostToDevice));
+        AV1G_HIP_CHECK(hipMemcpy(dplanes + ys + cs, hp.data(2), cs, hipMemcpyHostToDevice));
+        if (as) AV1G_HIP_CHECK(hipMemcpy(dplanes + ys + 2 * cs, hp.adata(), as, hipMemcpyHostToDevice));
         fin.W = hp.W; fin.H = hp.H; fin.mono = hp.mono; fin.aw = hp.aw; fin.ah = hp.ah; fin.yuv444 = hp.yuv444; fin.bitDepth = hp.bitDepth;
         fin.colorMatrix = matrix;
         fin.dsrc[0] = dplanes; fin.spitch[0] = hp.aw;
@@ -853,7 +849,7 @@ static int run_single(const GpConfig &cfg0, const Opts &o) {
         }
         std::vector<GpFrameIn> v = {fin}, al = {afin};
         if (afin.W > 0) v.push_back(afin);
-        if (gp_frames_transform(v, std::vector<GpXform>(v.size(), x), cfg.depth, 0, &dxf, err, &al) || hipDeviceSynchronize() != hipSuccess) {
+        if (gp_frames_transform(v, std::vector<GpXform>(v.size(), x), cfg.depth, 0, &dxf, err, &al) || AV1G_HIP_CHECK(hipDeviceSynchronize()) != hipSuccess) {
             fprintf(stderr, "crop / resize: %s\n", err.c_str());
             return 1;
         }
@@ -863,14 +859,14 @@ static int run_single(const GpConfig &cfg0, const Opts &o) {
     if (cfg.gray) {   // --grayscale: in place, after the resize
         std::vector<GpFrameIn> v = {fin};
         gp_frames_gray(v, cfg.gray, 0);
-        if (hipDeviceSynchronize() != hipSuccess) { fprintf(stderr, "grayscale: %s\n", hipGetErrorString(hipGetLastError())); return 1; }
+        if (AV1G_HIP_CHECK(hipDeviceSynchronize()) != hipSuccess) { fprintf(stderr, "grayscale: %s\n", hipGetErrorString(av1g_hip::last(__FILE__, __LINE__))); return 1; }
         fin = v[0];
     }
     const std::string tooBig = gp_size_refusal(fin.W, fin.H, encMaxMp);
     if (!tooBig.empty()) { fprintf(stderr, "%s: %s\n", o.in.c_str(), tooBig.c_str()); return 3; }
     if (kind == GP_FILE_JPEG && cfg.depth == 10 && !cfg.lossless) {   // 8-bit JPEG samples -> 10-bit planes (libavif's full-range rescaling)
         std::vector<GpFrameIn> v = {fin};
-        if (gp_frames_to_10bit(v, 0, &dconv, err) || hipDeviceSynchronize() != hipSuccess) {
+        if (gp_frames_to_10bit(v, 0, &dconv, err) || AV1G_HIP_CHECK(hipDeviceSynchronize()) != hipSuccess) {
             fprintf(stderr, "10-bit conversion: %s\n", err.c_str());
             return 1;
         }
@@ -885,8 +881,8 @@ static int run_single(const GpConfig &cfg0, const Opts &o) {
             const int s = (p && !a && !fin.yuv444) ? 1 : 0, w = (fin.W + s) >> s, h = (fin.H + s) >> s;
             const size_t at = yuv.size();
             yuv.resize(at + (size_t)w * h * B);
-            hipMemcpy2D(yuv.data() + at, (size_t)w * B, a ? afin.dsrc[0] : fin.dsrc[p], (size_t)(a ? afin.spitch[0] : fin.spitch[p]) * B,
-                         (size_t)w * B, h, hipMemcpyDeviceToHost);
+            AV1G_HIP_CHECK(hipMemcpy2D(yuv.data() + at, (size_t)w * B, a ? afin.dsrc[0] : fin.dsrc[p], (size_t)(a ? afin.spitch[0] : fin.spitch[p]) * B,
+                         (size_t)w * B, h, hipMemcpyDeviceToHost));
         }
         if (!gp_write_file(o.dumpSource, yuv.data(), yuv.size())) { fprintf(stderr, "write %s failed\n", o.dumpSource.c_str()); return 1; }
     }
@@ -929,9 +925,9 @@ static int run_single(const GpConfig &cfg0, const Opts &o) {
     // Linux: the ingest is not torn down; the process ends after this image (main: _exit), and the kernel frees its
     // memory faster than nvJPEG's teardown (the destroy took 77 ms on an L4, 35 ms of it freeing the preallocated decoder)
 #endif
-    if (dplanes) hipFree(dplanes);
-    if (dconv) hipFree(dconv);
-    if (dxf) hipFree(dxf);
+    if (dplanes) AV1G_HIP_CHECK(hipFree(dplanes));
+    if (dconv) AV1G_HIP_CHECK(hipFree(dconv));
+    if (dxf) AV1G_HIP_CHECK(hipFree(dxf));
     auto t2 = std::chrono::steady_clock::now();
     GpFrameOut &f = outs[0];
     GpFrameOut *fa = hasAlpha ? &aouts[0] : nullptr;
@@ -1058,6 +1054,7 @@ static int run_single(const GpConfig &cfg0, const Opts &o) {
 int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::string &outdir, bool gpuEntropy, bool stats,
                    const std::string &suffix);
 int main(int argc, char **argv) {
+    av1g_hip::fail_fast = true;
 #ifdef _WIN32
     SetConsoleOutputCP(65001);   // UTF-8 file names in messages (the manifest makes argv and file APIs UTF-8)
     timeBeginPeriod(1);          // 1 ms timer: the pipeline's short sleeps and timed waits would otherwise last 15.6 ms
@@ -1070,13 +1067,16 @@ int main(int argc, char **argv) {
     if (const char *queues = getenv("GP_MAX_CONNECTIONS")) setenv("GPU_MAX_HW_QUEUES", queues, 0);
 #ifdef _WIN32
     // Select the WDDM runtime's default host wait strategy.
-    hipSetDeviceFlags(hipDeviceScheduleAuto);
+    AV1G_HIP_PROBE(hipErrorSetOnActiveProcess, hipSetDeviceFlags(hipDeviceScheduleAuto));
 #else
-    hipSetDeviceFlags(hipDeviceScheduleBlockingSync);
+    AV1G_HIP_PROBE(hipErrorSetOnActiveProcess, hipSetDeviceFlags(hipDeviceScheduleBlockingSync));
 #endif
-    if (hipSetDevice(0) != hipSuccess) { fprintf(stderr, "no HIP device\n"); return 1; }
+    if (AV1G_HIP_CHECK(hipSetDevice(0)) != hipSuccess) { fprintf(stderr, "no HIP device\n"); return 1; }
+#ifdef _WIN32
+    if (!o.batch.empty() && AV1G_HIP_CHECK(av1g_hip::startWorkspace()) != hipSuccess) return 1;
+#endif
     int pools = 0;
-    if (hipDeviceGetAttribute(&pools, hipDeviceAttributeMemoryPoolsSupported, 0) == hipSuccess && !pools) {
+    if (!av1g_hip::workspaceActive() && AV1G_HIP_CHECK(hipDeviceGetAttribute(&pools, hipDeviceAttributeMemoryPoolsSupported, 0)) == hipSuccess && !pools) {
         fprintf(stderr, "this driver has no HIP memory pools (hipMallocAsync), which av1gpu needs\n");
         return 1;
     }
@@ -1089,7 +1089,9 @@ int main(int argc, char **argv) {
             c.qindex = q;
             const std::string suffix = (o.qlist.size() > 1 || o.nameQ) ? ".q" + std::to_string(q) : "";
             rc |= run_batch_mode(c, o.batch, o.outdir, o.gpuEntropy, o.stats, suffix);
+            if (rc) break;
         }
+        if (AV1G_HIP_CHECK(av1g_hip::finishWorkspace(rc == 0)) != hipSuccess) return 1;
         return rc;
     }
     const int rc = run_single(cfg, o);

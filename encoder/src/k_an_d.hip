@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // open-loop analysis kernels (32x64, 64x32, 64x64, 16x64, 64x16).
 #include "kernels.h"
 #include "dev_common.hiph"
@@ -17,8 +18,8 @@ static void launch_an(const GpBatch &B, const GpParams &P, uint32_t n, hipStream
     uint32_t grid = (n + NW - 1) / NW;
     // non-persistent grid: short CTAs let the hardware scheduler interleave other streams (recon wavefronts)
     if (grid > (1u << 30)) grid = 1u << 30;
-    if (bd == 10) k_analysis<W, H, BS, NW, 10><<<grid, NW * 32, 0, st>>>(B, P, n, GpLive{}, GpAnX{});
-    else k_analysis<W, H, BS, NW, 8><<<grid, NW * 32, 0, st>>>(B, P, n, GpLive{}, GpAnX{});
+    if (bd == 10) k_analysis<W, H, BS, NW, 10><<<grid, NW * 32, 0, st>>>(B, P, n, GpLive{}, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis", st);
+    else k_analysis<W, H, BS, NW, 8><<<grid, NW * 32, 0, st>>>(B, P, n, GpLive{}, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis", st);
 }
 
 // xs (null: none): per shape, the options of the staged analysis; mask: the shapes to launch (AV1G_BLOCK_* bits)
@@ -30,8 +31,8 @@ void gp_launch_an_d(const GpBatch &B, const GpParams &P, const uint32_t *shTotal
     // shared-memory limits.  On wave64 (CDNA), launching 32 threads wastes half of every 64-lane wavefront, so
     // pack NW = 2 (64 threads = 1 full wave64; 26.6 KB / 20.0 KB LDS < 64 KB CU LDS).
     int dev = 0, ws = 32;
-    if (hipGetDevice(&dev) == hipSuccess)
-        (void)hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev);
+    if (AV1G_HIP_CHECK(hipGetDevice(&dev)) == hipSuccess)
+        (void)AV1G_HIP_CHECK(hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev));
     launch_an<32, 64, AV1G_BLOCK_32X64, 2>(B, P, n(AV1G_BLOCK_32X64), st, bd, x(AV1G_BLOCK_32X64));
     if (ws == 64) {
         launch_an<64, 32, AV1G_BLOCK_64X32, 2>(B, P, n(AV1G_BLOCK_64X32), st, bd, x(AV1G_BLOCK_64X32));

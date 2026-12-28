@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // Lossless encoding (base_q_idx 0, GpConfig::lossless).  Every tx block is a 4x4 WHT in every plane and the
 // reconstruction IS the source, so every intra prediction can be computed from source pixels: there is no
 // closed loop and no wavefront, and the only thing that depends on the decisions is which neighbours a 4x4
@@ -72,8 +73,8 @@ int gp_upload_tables_ll(const GpHostTables *h) {
         fprintf(stderr, "lossless candidate tables: unexpected layout\n");
         return -1;
     }
-    if (hipMemcpyToSymbol(HIP_SYMBOL(c_llCand), cand, sizeof(LLCand) * LL_NCAND_Y) != hipSuccess) return -1;
-    if (hipMemcpyToSymbol(HIP_SYMBOL(c_llEnt), ent, sizeof(LLEnt) * LL_NE_Y) != hipSuccess) return -1;
+    if (AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(c_llCand), cand, sizeof(LLCand) * LL_NCAND_Y)) != hipSuccess) return -1;
+    if (AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(c_llEnt), ent, sizeof(LLEnt) * LL_NE_Y)) != hipSuccess) return -1;
     return 0;
 }
 
@@ -895,19 +896,19 @@ void gp_launch_ll_analysis(const GpBatch &B, const GpLossless &L, const uint32_t
     const uint64_t total = L.hostTotal;
     if (total) {
         const unsigned grid = (unsigned)((total + 127) / 128);
-        if (bd == 10) k_ll_cost<10><<<grid, 128, 0, st>>>(B, L, edgeFilter);
-        else k_ll_cost<8><<<grid, 128, 0, st>>>(B, L, edgeFilter);
+        if (bd == 10) k_ll_cost<10><<<grid, 128, 0, st>>>(B, L, edgeFilter), AV1G_HIP_LAUNCHED("k_ll_cost", st);
+        else k_ll_cost<8><<<grid, 128, 0, st>>>(B, L, edgeFilter), AV1G_HIP_LAUNCHED("k_ll_cost", st);
     }
     const bool pal = B.oPal != nullptr;
     for (int s = 0; s < GP_NSHAPES; s++) {
         if (!shTotal[s] || s >= AV1G_BLOCK_INVALID || (s >= 13 && s <= 15)) continue;
         const unsigned g = (shTotal[s] + 3) / 4;
         if (bd == 10) {
-            if (pal) k_ll_shape<10, true><<<g, 128, 0, st>>>(B, L, s, shTotal[s], fiOn);
-            else k_ll_shape<10, false><<<g, 128, 0, st>>>(B, L, s, shTotal[s], fiOn);
+            if (pal) k_ll_shape<10, true><<<g, 128, 0, st>>>(B, L, s, shTotal[s], fiOn), AV1G_HIP_LAUNCHED("k_ll_shape", st);
+            else k_ll_shape<10, false><<<g, 128, 0, st>>>(B, L, s, shTotal[s], fiOn), AV1G_HIP_LAUNCHED("k_ll_shape", st);
         } else {
-            if (pal) k_ll_shape<8, true><<<g, 128, 0, st>>>(B, L, s, shTotal[s], fiOn);
-            else k_ll_shape<8, false><<<g, 128, 0, st>>>(B, L, s, shTotal[s], fiOn);
+            if (pal) k_ll_shape<8, true><<<g, 128, 0, st>>>(B, L, s, shTotal[s], fiOn), AV1G_HIP_LAUNCHED("k_ll_shape", st);
+            else k_ll_shape<8, false><<<g, 128, 0, st>>>(B, L, s, shTotal[s], fiOn), AV1G_HIP_LAUNCHED("k_ll_shape", st);
         }
     }
 }
@@ -917,19 +918,19 @@ void gp_launch_ll_recon(const GpBatch &B, const GpLossless &L, int edgeFilter, i
     const bool pal = B.oPal != nullptr;
     if (bd == 10) {
         if (pal) {
-            k_ll_decide<10, true><<<B.nSb, LL_NT, 0, st>>>(B, L, fiOn);
-            k_ll_coeffs<10, true><<<B.nSb, LL_NT, 0, st>>>(B, edgeFilter);
+            k_ll_decide<10, true><<<B.nSb, LL_NT, 0, st>>>(B, L, fiOn), AV1G_HIP_LAUNCHED("k_ll_decide", st);
+            k_ll_coeffs<10, true><<<B.nSb, LL_NT, 0, st>>>(B, edgeFilter), AV1G_HIP_LAUNCHED("k_ll_coeffs", st);
         } else {
-            k_ll_decide<10, false><<<B.nSb, LL_NT, 0, st>>>(B, L, fiOn);
-            k_ll_coeffs<10, false><<<B.nSb, LL_NT, 0, st>>>(B, edgeFilter);
+            k_ll_decide<10, false><<<B.nSb, LL_NT, 0, st>>>(B, L, fiOn), AV1G_HIP_LAUNCHED("k_ll_decide", st);
+            k_ll_coeffs<10, false><<<B.nSb, LL_NT, 0, st>>>(B, edgeFilter), AV1G_HIP_LAUNCHED("k_ll_coeffs", st);
         }
     } else {
         if (pal) {
-            k_ll_decide<8, true><<<B.nSb, LL_NT, 0, st>>>(B, L, fiOn);
-            k_ll_coeffs<8, true><<<B.nSb, LL_NT, 0, st>>>(B, edgeFilter);
+            k_ll_decide<8, true><<<B.nSb, LL_NT, 0, st>>>(B, L, fiOn), AV1G_HIP_LAUNCHED("k_ll_decide", st);
+            k_ll_coeffs<8, true><<<B.nSb, LL_NT, 0, st>>>(B, edgeFilter), AV1G_HIP_LAUNCHED("k_ll_coeffs", st);
         } else {
-            k_ll_decide<8, false><<<B.nSb, LL_NT, 0, st>>>(B, L, fiOn);
-            k_ll_coeffs<8, false><<<B.nSb, LL_NT, 0, st>>>(B, edgeFilter);
+            k_ll_decide<8, false><<<B.nSb, LL_NT, 0, st>>>(B, L, fiOn), AV1G_HIP_LAUNCHED("k_ll_decide", st);
+            k_ll_coeffs<8, false><<<B.nSb, LL_NT, 0, st>>>(B, edgeFilter), AV1G_HIP_LAUNCHED("k_ll_coeffs", st);
         }
     }
 }

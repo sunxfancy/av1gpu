@@ -1,8 +1,13 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
+#include <memory>
 // Batch mode = many images in flight.  The ingest module delivers GPU-resident 4:2:0 (--yuv 444: 4:4:4) planes in
 // size-classed batches (NVJPG hardware decode, CPU workers only parse/read); each ingest batch is
 // encoded as one GPU batch (analysis -> DP -> wavefront closed loop -> pack), then entropy coded
 // (GPU: av1core GPU entropy, or CPU writer threads) and written.  Reports img/s, MP/s, per-stage times, CPU use.
 #include "pipeline.h"
+#include "entropy_queue.h"
+#include "hip_lifetime.h"
 #include "pinned.h"
 #include "imageio.h"
 #include "ingest_api.h"
@@ -287,7 +292,7 @@ extern const char *const gp_lossless_jpeg_refusal =
 std::string gp_lossless_oom_hint(const GpConfig &cfg, const std::string &err, double batchMp) {
     if (!cfg.lossless || err.find("out of memory") == std::string::npos) return "";
     size_t fr = 0, tot = 0;
-    hipMemGetInfo(&fr, &tot);
+    AV1G_HIP_CHECK(hipMemGetInfo(&fr, &tot));
     char b[400];
     if (batchMp > 0)
         snprintf(b, sizeof b, "[av1gpu] out of GPU memory: lossless batches need about 1 GB of GPU memory per megapixel of "
@@ -337,20 +342,14 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
         // thread's CUDA calls blocked: 0.17 s at the first k_dp launch on an L4 (nsys)
         size_t cur = 0;
         const size_t need = gp_recon_local_bytes();
-        if (hipDeviceGetLimit(&cur, hipLimitStackSize) != hipSuccess) {
-            hipGetLastError();
-        } else if (need > cur && hipDeviceSetLimit(hipLimitStackSize, need) != hipSuccess) {
-            hipGetLastError();   // (only slower)
+        if (AV1G_HIP_PROBE(hipErrorUnsupportedLimit, hipDeviceGetLimit(&cur, hipLimitStackSize)) != hipSuccess) {
+            av1g_hip::last(__FILE__, __LINE__);
+        } else if (need > cur && AV1G_HIP_PROBE(hipErrorUnsupportedLimit, hipDeviceSetLimit(hipLimitStackSize, need)) != hipSuccess) {
+            av1g_hip::last(__FILE__, __LINE__);   // (only slower)
         }
     }
-    // Keep work submitted to the Windows display GPU short enough for WDDM.
-#ifdef _WIN32
-    constexpr double defaultBatchMp = 4.0, defaultEncodeMp = 8.0;
-    constexpr int defaultEncoders = 1;
-#else
     constexpr double defaultBatchMp = 16.0, defaultEncodeMp = 48.0;
     constexpr int defaultEncoders = 3;
-#endif
     const char *bmp = getenv("GP_BATCH_MP");
     // CPU threads scale with the CPUs this process may use (affinity mask, cgroup limit): JPEG parse / CPU entropy
     // decode, PNG / WebP decode and --cpu-entropy writers each get one thread per CPU.  The GPU-side counts (encoders,
@@ -380,9 +379,48 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
         if (cfg.trim.on) return "";   // (the size that counts is known after the trim: the encoder threads check it)
         return gp_size_refusal(*ow, *oh, encMaxMp, gp_xform_runs(x, W, H, *ow, *oh) ? " after crop / resize" : "");
     };
-    char eb[256] = {0};
     const double t0 = now_ms(), c0 = cpu_ms();
-    ingest_ctx *ictx = ingest_create(&ic, eb, sizeof eb);
+    // Construct all lanes before starting workers. Array teardown is in reverse
+    // construction order, after all joins and after ingest has drained its inputs.
+    struct EncoderLane {
+        std::unique_ptr<GpEncoder> extra;
+        hipStream_t stream = nullptr;
+        std::unique_ptr<GpEncoder> small;
+        bool quarantined = false;
+        ~EncoderLane() {
+            small.reset();
+            if (stream && !quarantined) {
+                const auto rc = AV1G_HIP_CHECK(av1g_hip::destroyStream(stream));
+                if (rc != hipSuccess) fprintf(stderr, "destroy encoder stream: HIP %d\n", (int)rc);
+            }
+        }
+    };
+    const int nEnc = std::max(1, env_int("GP_ENCODERS", defaultEncoders));
+    auto lanes = std::make_unique<EncoderLane[]>(nEnc);
+    for (int k = 0; k < nEnc; ++k) {
+        auto &lane = lanes[k];
+        if (k) {
+            lane.extra = std::make_unique<GpEncoder>();
+            if (lane.extra->init(bcfg, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+        }
+        const auto rc = av1gpu::acquireHip(lane.stream, [](auto p) {
+            return AV1G_HIP_CHECK(hipStreamCreateWithFlags(p, hipStreamNonBlocking));
+        });
+        if (rc != hipSuccess) {
+            fprintf(stderr, "encoder %d stream: HIP %d (%s)\n", k, (int)rc, hipGetErrorString(rc));
+            return 1;
+        }
+        if (bcfg.smallMp > 0) {
+            GpConfig cs = bcfg;
+            cs.P = bcfg.Psmall;
+            cs.an = bcfg.anSmall;
+            lane.small = std::make_unique<GpEncoder>();
+            if (lane.small->init(cs, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
+        }
+    }
+    char eb[256] = {0};
+    std::unique_ptr<ingest_ctx, decltype(&ingest_destroy)> ingest(ingest_create(&ic, eb, sizeof eb), &ingest_destroy);
+    ingest_ctx *ictx = ingest.get();
     if (!ictx) { fprintf(stderr, "ingest_create: %s\n", eb); return 1; }
     std::vector<const char *> cp;
     for (auto &p : paths) cp.push_back(p.c_str());
@@ -390,18 +428,22 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
     ingest_finish_submit(ictx);
     Agg A;
     int failures = 0;
-    struct Job {
+    using Records = av1gpu::EntropyRecords<GpDevRecords, hipStream_t>;
+    struct Job : Records {
+        using Records::Records;
         std::vector<GpFrameOut> outs;
         std::vector<std::vector<uint8_t>> iccs;
         std::vector<int> orients;   // EXIF orientation per image (AVIF irot/imir)
         std::vector<std::string> names;
-        GpDevRecords dev;   // device-resident records (gpuEntropy)
         // alpha: per image its monochrome alpha frame (W = 0: none), encoded after the colour frames as one more
         // batch of the job; alphaOf[i] = the image's index in aouts / adev, -1 without alpha
         std::vector<GpFrameIn> afin;
         std::vector<int> alphaOf;
         std::vector<GpFrameOut> aouts;
-        GpDevRecords adev;
+    };
+    av1gpu::EntropyQueue<Job> queue;
+    auto cancel = [&]() {
+        if (queue.cancel()) ingest_request_stop(ictx);
     };
     auto emit = [&](Job &j) -> int {
         std::vector<GpFrameOut> &outs = j.outs;
@@ -430,8 +472,12 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 std::string e2;
                 for (;;) {
                     const size_t i = next.fetch_add(1);
-                    if (i >= n) break;
-                    if (gp_entropy_cpu(outs[i], iccs[i], obus[i], avifs[i], e2, alphaOut(i), &aobus[i])) bad++;
+                    if (i >= n || queue.cancelled()) break;
+                    if (gp_entropy_cpu(outs[i], iccs[i], obus[i], avifs[i], e2, alphaOut(i), &aobus[i])) {
+                        cancel();
+                        fprintf(stderr, "entropy %s: %s\n", names[i].c_str(), e2.c_str());
+                        bad++;
+                    }
                     if (const char *rd = getenv("GP_DUMP_RECORDS")) {
                         // debug: raw DecisionRecord arrays (fp, blocks, block_txb, txb, coeffs) per image
                         const GpFrameOut &o = outs[i];
@@ -466,22 +512,18 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
         A.writeWall += now_ms() - tw;
         return 0;
     };
-    // ---- pipeline: main thread = ingest + GPU decisions/recon (stream es); entropy thread = GPU entropy
+    // ---- pipeline: main thread = ingest + GPU decisions/recon (per-lane streams); entropy thread = GPU entropy
     // (av1core GPU entropy, per-thread default stream) + mux + write of the previous batch ----
     const double targetMp = getenv("GP_ENCODE_MP") ? atof(getenv("GP_ENCODE_MP")) : defaultEncodeMp;
-    const int maxImgs = getenv("GP_ENCODE_IMGS") ? atoi(getenv("GP_ENCODE_IMGS")) : 192;
+    const int maxImgs = std::max(1, getenv("GP_ENCODE_IMGS") ? atoi(getenv("GP_ENCODE_IMGS")) : 192);
     // --lossless: the first out-of-GPU-memory error also prints how to avoid it (once; failures are handled as before)
     std::atomic<bool> oomHinted{false};
     auto oomHint = [&](const std::string &e) {
         const std::string h = gp_lossless_oom_hint(cfg, e, targetMp);
         if (!h.empty() && !oomHinted.exchange(true)) fprintf(stderr, "%s\n", h.c_str());
     };
-    hipStream_t es;
-    hipStreamCreateWithFlags(&es, hipStreamNonBlocking);
-    std::mutex mu, aggMu;
-    std::condition_variable cv;
-    std::deque<Job *> q;
-    bool done = false;
+    std::mutex aggMu;
+
     std::atomic<int> entFail{0};
     // entropy threads: device-resident records -> stream-ordered GPU entropy (several batches in flight,
     // overlapping the encoders), or the CPU writer (merged jobs, worker threads)
@@ -489,46 +531,43 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
     for (int et = 0; et < (gpuEntropy ? nEntThreads : 1); et++)
         entThreads.emplace_back([&]() {
             hipStream_t ts;
-            hipStreamCreateWithFlags(&ts, hipStreamNonBlocking);
+            if (const auto e = AV1G_HIP_CHECK(hipStreamCreateWithFlags(&ts, hipStreamNonBlocking))) {
+                fprintf(stderr, "entropy stream: HIP %d (%s)\n", (int)e, hipGetErrorString(e));
+                cancel(); entFail++; return;
+            }
             std::string terr;
             GpEntScratch escr;
-            for (;;) {
-                Job *j;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [&] { return !q.empty() || done; });
-                    if (q.empty()) break;
-                    j = q.front();
-                    q.pop_front();
-                }
-                cv.notify_all();
+            while (auto j = queue.pop(ts)) {
+                std::string batchLabel = j->names.empty() ? "entropy" : j->names.front();
+                av1g_hip::batch = batchLabel.c_str();
+                if (queue.cancelled()) continue;
                 if (gpuEntropy) {
                     const double te = now_ms();
                     std::vector<std::vector<std::vector<uint8_t>>> tb;
                     double gms = 0;
-                    if (gp_entropy_dev(j->dev, ts, escr, tb, &gms, terr)) { fprintf(stderr, "entropy: %s\n", terr.c_str()); oomHint(terr); entFail++; }
-                    gp_dev_records_free(j->dev, ts);
+                    if (gp_entropy_dev(j->dev, ts, escr, tb, &gms, terr)) { fprintf(stderr, "entropy: %s\n", terr.c_str()); oomHint(terr); cancel(); entFail++; }
+                    j->releaseColor();
                     std::vector<std::vector<std::vector<uint8_t>>> atb;   // alpha frames of the job (one more entropy batch)
-                    if (j->adev.pool) {
+                    if (j->adev.pool && !queue.cancelled()) {
                         double gms2 = 0;
                         if (gp_entropy_dev(j->adev, ts, escr, atb, &gms2, terr)) {
                             fprintf(stderr, "entropy (alpha): %s\n", terr.c_str());
                             oomHint(terr);
-                            entFail++;
+                            cancel(); entFail++;
                         }
-                        gp_dev_records_free(j->adev, ts);
                         gms += gms2;
                     }
+                    j->releaseAlpha();
                     const double tm = now_ms();
                     uint64_t bytes = 0;
                     int wf = 0;
-                    for (size_t i = 0; i < tb.size(); i++) {
+                    for (size_t i = 0; i < tb.size() && !queue.cancelled(); i++) {
                         std::vector<uint8_t> obu, aobu, av;
-                        if (gp_assemble_obus(&j->dev.fp[i], tb[i], false, obu, terr)) { entFail++; continue; }
+                        if (gp_assemble_obus(&j->dev.fp[i], tb[i], false, obu, terr)) { cancel(); entFail++; continue; }
                         const int ai = i < j->alphaOf.size() ? j->alphaOf[i] : -1;
-                        if (ai >= 0 && ((size_t)ai >= atb.size() || gp_assemble_obus(&j->adev.fp[ai], atb[ai], false, aobu, terr))) { entFail++; continue; }
+                        if (ai >= 0 && ((size_t)ai >= atb.size() || gp_assemble_obus(&j->adev.fp[ai], atb[ai], false, aobu, terr))) { cancel(); entFail++; continue; }
                         if (gp_mux_avif(j->dev.fp[i], obu.data(), obu.size(), ai >= 0 ? aobu.data() : nullptr, aobu.size(), j->iccs[i],
-                                        j->orients[i], av, terr)) { entFail++; continue; }
+                                        j->orients[i], av, terr)) { cancel(); entFail++; continue; }
                         bytes += av.size();
                         if (write && !gp_write_file(outdir + "/" + j->names[i] + suffix + ".avif", av.data(), av.size())) wf++;
                         if (write && bcfg.wantRecon && i < j->outs.size() &&
@@ -543,24 +582,21 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                     A.bytes += bytes;
                     failures += wf;
                 } else if (emit(*j)) {
-                    entFail++;
+                    cancel(); entFail++;
                 }
-                delete j;
+                av1g_hip::batch = "entropy idle";
             }
             gp_ent_scratch_free(escr, ts);
-            hipStreamSynchronize(ts);
-            hipStreamDestroy(ts);
+            const auto drained = AV1G_HIP_CHECK(av1g_hip::synchronize(ts));
+            const auto destroyed = AV1G_HIP_CHECK(av1g_hip::destroyStream(ts));
+            if (drained != hipSuccess || destroyed != hipSuccess) {
+                fprintf(stderr, "entropy stream cleanup: HIP sync=%d destroy=%d\n", (int)drained, (int)destroyed);
+                cancel();
+                entFail++;
+            }
         });
-    auto push = [&](Job *j) {
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return q.size() < 3; });  // bounded queue towards the entropy thread
-        q.push_back(j);
-        lk.unlock();
-        cv.notify_all();
-    };
     // N encoder threads (separate streams/encoders) so one batch's latency-bound wavefront overlaps the
     // next batch's throughput-bound analysis.  Ingest batches are gathered under a lock.
-    const int nEnc = std::max(1, env_int("GP_ENCODERS", defaultEncoders));
     // ingest batches one encoder may hold; at least 1, or with GP_ENCODERS >= GP_INGEST_INFLIGHT no encoder took any
     // and the run never finished
     const int heldMax = std::max(1, ic.max_inflight / (nEnc + 1));
@@ -595,8 +631,9 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
         size_t next = 0;
         bool listDone = false;
         auto one = [&](const ingest_fallback &fe, hipStream_t &fs) {
-            if (ingestDrained && encLive == 0) return;   // the encoders stopped (error)
+            if (queue.cancelled() || (ingestDrained && encLive == 0)) return;   // the encoders stopped (error)
             const std::string &p = paths[fe.index];
+            av1g_hip::batch = p;
             const GpFileKind kind = gp_sniff(p);
             if (kind != GP_FILE_WEBP && kind != GP_FILE_PNG) {
                 fprintf(stderr, "[av1gpu] skipped %s: %s\n", p.c_str(),
@@ -624,9 +661,9 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
             const int64_t px = (int64_t)hp.W * hp.H;
             {
                 std::unique_lock<std::mutex> lk(fbMu);
-                while (fbQueuedPx > 0 && fbQueuedPx + px > queuePx && !(ingestDrained && encLive == 0))
+                while (!queue.cancelled() && fbQueuedPx > 0 && fbQueuedPx + px > queuePx && !(ingestDrained && encLive == 0))
                     fbCv.wait_for(lk, std::chrono::milliseconds(20));
-                if (ingestDrained && encLive == 0) return;   // the encoders stopped (error): nobody would take the frame
+                if (queue.cancelled() || (ingestDrained && encLive == 0)) return;   // the encoders stopped (error): nobody would take the frame
                 fbQueuedPx += px;   // reserved before the upload, so the workers together stay within the limit
             }
             auto unreserve = [&]() {
@@ -634,23 +671,28 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 fbQueuedPx -= px;
             };
             const size_t ys = hp.bytes(0), cs = hp.bytes(1), as = hp.abytes();   // bytes (10-bit: uint16_t samples)
-            if (!fs) hipStreamCreateWithFlags(&fs, hipStreamNonBlocking);
+            hipError_t upload = fs ? hipSuccess : av1gpu::acquireHip(fs, [](auto p) { return AV1G_HIP_CHECK(hipStreamCreateWithFlags(p, hipStreamNonBlocking)); });
             uint8_t *d = nullptr;
-            if (hipMallocAsync((void **)&d, ys + 2 * cs + as, fs) != hipSuccess) {
-                hipGetLastError();
-                fprintf(stderr, "[av1gpu] skipped %s: out of GPU memory for its planes\n", p.c_str());
+            if (upload == hipSuccess) upload = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&d, ys + 2 * cs + as, fs));
+            if (upload != hipSuccess) {
+                av1g_hip::last(__FILE__, __LINE__);
+                cancel(); encFail++;
+                fprintf(stderr, "[av1gpu] skipped %s: plane allocation/stream: HIP %d (%s)\n", p.c_str(), (int)upload, hipGetErrorString(upload));
                 oomHint("out of memory");
                 unreserve();
                 cpuFallbackA++;
                 return;
             }
-            hipMemcpyAsync(d, hp.data(0), ys, hipMemcpyHostToDevice, fs);
-            hipMemcpyAsync(d + ys, hp.data(1), cs, hipMemcpyHostToDevice, fs);
-            hipMemcpyAsync(d + ys + cs, hp.data(2), cs, hipMemcpyHostToDevice, fs);
-            if (as) hipMemcpyAsync(d + ys + 2 * cs, hp.adata(), as, hipMemcpyHostToDevice, fs);
-            if (const hipError_t se = hipStreamSynchronize(fs)) {
-                hipGetLastError();
-                fprintf(stderr, "[av1gpu] skipped %s: upload failed (%s)\n", p.c_str(), hipGetErrorString(se));
+            if (upload == hipSuccess) upload = AV1G_HIP_CHECK(hipMemcpyAsync(d, hp.data(0), ys, hipMemcpyHostToDevice, fs));
+            if (upload == hipSuccess) upload = AV1G_HIP_CHECK(hipMemcpyAsync(d + ys, hp.data(1), cs, hipMemcpyHostToDevice, fs));
+            if (upload == hipSuccess) upload = AV1G_HIP_CHECK(hipMemcpyAsync(d + ys + cs, hp.data(2), cs, hipMemcpyHostToDevice, fs));
+            if (as && upload == hipSuccess) upload = AV1G_HIP_CHECK(hipMemcpyAsync(d + ys + 2 * cs, hp.adata(), as, hipMemcpyHostToDevice, fs));
+            const auto drained = AV1G_HIP_CHECK(av1g_hip::synchronize(fs));
+            if (upload == hipSuccess) upload = drained;
+            if (upload != hipSuccess) {
+                cancel(); encFail++;
+                fprintf(stderr, "[av1gpu] skipped %s: plane upload HIP %d (%s)\n", p.c_str(), (int)upload, hipGetErrorString(upload));
+                AV1G_HIP_CHECK(av1g_hip::retire(d, fs));
                 unreserve();
                 cpuFallbackA++;
                 return;
@@ -690,7 +732,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                     }
                     one(fe, fs);
                 }
-                if (fs) hipStreamDestroy(fs);
+                if (fs) AV1G_HIP_CHECK(av1g_hip::destroyStream(fs));
             });
         std::vector<ingest_fallback> fb(4096);
         for (;;) {
@@ -718,10 +760,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
     // RGBA test set the base preset gave 3-4 % smaller lossy alpha payloads (0.4 % of the files) at 0.1 dB higher alpha
     // PSNR, but 35 % lower throughput on a set of mostly small images
     const GpConfig acfg = gp_alpha_config(bcfg);
-    struct AlphaEnc {
-        GpEncoder *e = nullptr;
-        ~AlphaEnc() { delete e; }
-    };
+    using AlphaEnc = std::unique_ptr<GpEncoder>;
     // k_dp's safety net acted (GpTimes::dpRepaired; 0 unless the partition check missed a case): the inputs it coded blocks of
     auto warnNet = [](const Job *j, bool alpha) {
         const std::vector<GpFrameOut> &o = alpha ? j->aouts : j->outs;
@@ -736,48 +775,86 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
         for (size_t i = 0; i < j->afin.size(); i++)
             if (j->afin[i].W) { j->alphaOf[i] = (int)al.size(); al.push_back(j->afin[i]); }
         if (al.empty()) return true;
-        if (!ea.e) {
-            ea.e = new GpEncoder;
-            if (ea.e->init(acfg, eerr)) return false;
+        if (!ea) {
+            ea = std::make_unique<GpEncoder>();
+            if (ea->init(acfg, eerr)) return false;
         }
         GpTimes ta;
-        if (ea.e->encode(al, j->aouts, ta, eerr, s, gpuEntropy ? &j->adev : nullptr)) return false;
+        if (ea->encode(al, j->aouts, ta, eerr, s, gpuEntropy ? &j->adev : nullptr)) return false;
         if (ta.dpRepaired) warnNet(j, true);
         std::lock_guard<std::mutex> lk2(aggMu);
+        A.pack += ta.pack;
         A.analysis += ta.analysis; A.recon += ta.recon; A.gpuTotal += ta.total; A.blocks += ta.blocks; A.dpRepaired += ta.dpRepaired;
         A.peakDev = std::max(A.peakDev, ta.deviceBytes);
         A.alphaImages += al.size();
         for (auto &f : al) A.alphaPixels += (uint64_t)f.W * f.H;
         return true;
     };
-    auto encLoop = [&](GpEncoder *E, GpEncoder *Es, hipStream_t s) {
+    struct FallbackBuffers {
+        hipStream_t stream;
+        std::vector<uint8_t *> planes;
+        void release() {
+            for (uint8_t *plane : planes) AV1G_HIP_CHECK(av1g_hip::retire(plane, stream));
+            planes.clear();
+        }
+        const bool &quarantined;
+        explicit FallbackBuffers(const EncoderLane &lane) : stream(lane.stream), quarantined(lane.quarantined) {}
+        FallbackBuffers(const FallbackBuffers &) = delete;
+        FallbackBuffers &operator=(const FallbackBuffers &) = delete;
+        ~FallbackBuffers() { if (!quarantined) release(); }
+    };
+    auto encLoop = [&](EncoderLane &lane) {
+        auto *E = lane.extra ? lane.extra.get() : &enc;
+        auto *Es = lane.small.get();
+        hipStream_t s = lane.stream;
         std::string eerr;
         AlphaEnc ea;
-        for (;;) {
-            std::vector<ingest_batch> held;
+        auto encodeFailed = [&] {
+            lane.quarantined = E->reconUnjoined() || (Es && Es->reconUnjoined()) || (ea && ea->reconUnjoined());
+            fprintf(stderr, "encode: %s\n", eerr.c_str());
+            oomHint(eerr);
+            cancel();
+            encFail++;
+        };
+        std::shared_ptr<ingest_batch> pending;
+        std::string batchLabel;
+        int cursor = 0;
+        while (!queue.cancelled()) {
+            std::vector<std::shared_ptr<ingest_batch>> held;
             std::vector<GpFrameIn> fin;
-            Job *job = new Job;
+            auto job = std::make_unique<Job>(s);
             double mpAcc = 0;   // megapixels encoded (after crop / resize)
-            std::vector<uint8_t *> fbHeld;
+            FallbackBuffers fallback(lane);
+            auto &fbHeld = fallback.planes;
             std::vector<GpXform> xfin;   // per fin entry
             std::vector<std::string> srcs;   // per fin entry: its input path (messages)
             int fbConv = 0;   // how many of fbHeld are conversion buffers (10-bit, crop / resize), not fallback images
             // ingest batches up to timeoutMs (-1: wait for one), until the batch has GP_ENCODE_MP
             auto takeIngest = [&](int timeoutMs) {
                 std::lock_guard<std::mutex> lk(inMu);
-                while (more && mpAcc < targetMp && (int)fin.size() < maxImgs && (int)held.size() < heldMax) {
-                    const double tw = now_ms();
-                    ingest_batch b;
-                    const int r = ingest_next_batch(ictx, &b, timeoutMs);
-                    {
-                        std::lock_guard<std::mutex> lk2(aggMu);
-                        A.ingestWait += now_ms() - tw;
+                while ((pending || more) && (fin.empty() || mpAcc < targetMp) && (int)fin.size() < maxImgs && (int)held.size() < heldMax) {
+                    if (!pending) {
+                        const double tw = now_ms();
+                        ingest_batch b;
+                        const int r = ingest_next_batch(ictx, &b, timeoutMs);
+                        {
+                            std::lock_guard<std::mutex> lk2(aggMu);
+                            A.ingestWait += now_ms() - tw;
+                        }
+                        if (r == -1 && timeoutMs >= 0) break;   // none ready yet
+                        if (r == 0) { more = false; ingestDrained = true; break; }
+                        if (r < 0) { char e2[256]; ingest_last_error(ictx, e2, sizeof e2); fprintf(stderr, "ingest: %s\n", e2); more = false; ingestDrained = true; cancel(); encFail++; break; }
+                        pending.reset(new ingest_batch(b), [ictx, s, &lane](ingest_batch *batch) {
+                            // Leave uncertain inputs in ictx->held until ingest_destroy proves completion.
+                            if (!lane.quarantined) ingest_release_batch(ictx, batch->batch_id, s);
+                            delete batch;
+                        });
+                        cursor = 0;
                     }
-                    if (r == -1 && timeoutMs >= 0) break;   // none ready yet
-                    if (r == 0) { more = false; ingestDrained = true; break; }
-                    if (r < 0) { char e2[256]; ingest_last_error(ictx, e2, sizeof e2); fprintf(stderr, "ingest: %s\n", e2); more = false; ingestDrained = true; encFail++; break; }
-                    held.push_back(b);
-                    for (int i = 0; i < b.n_images; i++) {
+                    held.push_back(pending);
+                    const auto &b = *pending;
+                    for (; cursor < b.n_images; ++cursor) {
+                        const int i = cursor;
                         const ingest_image &im = b.images[i];
                         if (cfg.lossless) {   // (ingest delivers JPEGs only)
                             fprintf(stderr, "[av1gpu] skipped %s: %s\n", paths[im.index].c_str(), gp_lossless_jpeg_refusal);
@@ -792,6 +869,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                             cpuFallbackA++;
                             continue;
                         }
+                        if (!fin.empty() && (mpAcc + ow * (double)oh / 1e6 > targetMp || (int)fin.size() >= maxImgs)) return;
                         xfin.push_back(x);
                         GpFrameIn f;
                         f.W = im.width; f.H = im.height; f.mono = im.mono; f.aw = im.aw; f.ah = im.ah; f.yuv444 = im.chroma_full;
@@ -806,6 +884,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                         job->afin.emplace_back();   // (JPEG: no alpha)
                         mpAcc += ow * (double)oh / 1e6;
                     }
+                    pending.reset();
                 }
             };
             // JPEG batches that are ready first, then decoded PNG / WebP frames, then wait for JPEG batches.  With fast PNG
@@ -815,8 +894,11 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
             takeIngest(0);
             {
                 std::lock_guard<std::mutex> lk(fbMu);
-                while (!fbReady.empty() && mpAcc < targetMp && (int)fin.size() < maxImgs) {
+                while (!fbReady.empty() && (fin.empty() || mpAcc < targetMp) && (int)fin.size() < maxImgs) {
                     const FbFrame F = fbReady.front();
+                    int ow = F.f.W, oh = F.f.H;
+                    if (F.x.active()) gp_xform_size(F.x, F.f.W, F.f.H, &ow, &oh);
+                    if (!fin.empty() && mpAcc + ow * (double)oh / 1e6 > targetMp) break;
                     fbReady.pop_front();
                     fbQueuedPx -= (int64_t)F.f.W * F.f.H;
                     fin.push_back(F.f);
@@ -827,22 +909,22 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                     job->afin.push_back(F.a);
                     fbHeld.push_back(F.d);
                     xfin.push_back(F.x);
-                    int ow = F.f.W, oh = F.f.H;
-                    if (F.x.active()) gp_xform_size(F.x, F.f.W, F.f.H, &ow, &oh);
                     mpAcc += ow * (double)oh / 1e6;
                 }
             }
             if (!fbHeld.empty()) fbCv.notify_all();   // room in the fallback queue
             takeIngest(-1);
+            batchLabel = srcs.empty() ? "encoder idle" : srcs.front();
+            av1g_hip::batch = batchLabel.c_str();
             bool identified = false;
             if (!fin.empty() && cfg.identify) {
                 // --identify: each frame's size and (--trim) measurement on stdout; nothing is encoded, so the frames
                 // leave the job here and their buffers are released below
                 std::vector<int> verdict(fin.size(), GP_TRIM_WHOLE);
                 std::vector<GpTrimReport> report;
-                if (cfg.trim.on && gp_frames_trim(fin, xfin, cfg.trim, s, verdict, eerr, &job->afin, &report)) { fprintf(stderr, "trim: %s\n", eerr.c_str()); encFail++; delete job; return; }
+                if (cfg.trim.on && gp_frames_trim(fin, xfin, cfg.trim, s, verdict, eerr, &job->afin, &report)) { fprintf(stderr, "trim: %s\n", eerr.c_str()); cancel(); encFail++; return; }
                 std::vector<GpChroma> chroma;
-                if (cfg.identifyChroma && gp_frames_chroma(fin, s, chroma, eerr)) { fprintf(stderr, "identify-chroma: %s\n", eerr.c_str()); encFail++; delete job; return; }
+                if (cfg.identifyChroma && gp_frames_chroma(fin, s, chroma, eerr)) { fprintf(stderr, "identify-chroma: %s\n", eerr.c_str()); cancel(); encFail++; return; }
                 std::string lines;
                 for (size_t i = 0; i < fin.size(); i++) {
                     lines += gp_identify_json(srcs[i], fin[i].W, fin[i].H, job->orients[i], &cfg.trim,
@@ -865,7 +947,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 // --trim: the box of each frame (one launch, then a wait for this stream), the kept crop in xfin; blank
                 // frames (--skip-blank) leave the batch here
                 std::vector<int> verdict;
-                if (gp_frames_trim(fin, xfin, cfg.trim, s, verdict, eerr, &job->afin)) { fprintf(stderr, "trim: %s\n", eerr.c_str()); encFail++; delete job; return; }
+                if (gp_frames_trim(fin, xfin, cfg.trim, s, verdict, eerr, &job->afin)) { fprintf(stderr, "trim: %s\n", eerr.c_str()); cancel(); encFail++; return; }
                 size_t k = 0;
                 for (size_t i = 0; i < fin.size(); i++) {
                     if (verdict[i] == GP_TRIM_BLANK) {
@@ -893,31 +975,30 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 job->afin.resize(k);
             }
             if (!fin.empty() && cfg.tone.on() && gp_frames_tone(fin, xfin, cfg.tone, s, eerr)) {   // in place, before the resize
-                fprintf(stderr, "tone: %s\n", eerr.c_str()); encFail++; delete job; return;
+                fprintf(stderr, "tone: %s\n", eerr.c_str()); cancel(); encFail++; return;
             }
             if (!fin.empty() && anyXform) {
                 // crop / shrink (straight to 10 bits with --depth 10; colour with alpha-weighted taps where it has alpha),
                 // then the alpha frames (PNG / WebP transparency) the same way: monochrome, already at the colour's depth.
                 // Freed with the fallback planes
                 uint8_t *cb = nullptr;
-                if (gp_frames_transform(fin, xfin, cfg.depth, s, &cb, eerr, &job->afin)) { fprintf(stderr, "crop / resize: %s\n", eerr.c_str()); oomHint(eerr); encFail++; delete job; return; }
+                if (gp_frames_transform(fin, xfin, cfg.depth, s, &cb, eerr, &job->afin)) { fprintf(stderr, "crop / resize: %s\n", eerr.c_str()); oomHint(eerr); cancel(); encFail++; return; }
                 if (cb) { fbHeld.push_back(cb); fbConv++; }
-                if (gp_frames_transform(job->afin, xfin, cfg.depth, s, &cb, eerr)) { fprintf(stderr, "crop / resize: %s\n", eerr.c_str()); oomHint(eerr); encFail++; delete job; return; }
+                if (gp_frames_transform(job->afin, xfin, cfg.depth, s, &cb, eerr)) { fprintf(stderr, "crop / resize: %s\n", eerr.c_str()); oomHint(eerr); cancel(); encFail++; return; }
                 if (cb) { fbHeld.push_back(cb); fbConv++; }
             }
             if (!fin.empty() && cfg.gray) gp_frames_gray(fin, cfg.gray, s);   // --grayscale: in place, after the resize
             if (!fin.empty() && cfg.depth == 10 && !cfg.lossless) {
                 // --depth 10: ingest frames (8-bit JPEG samples) -> 10-bit planes; freed with the fallback planes
                 uint8_t *cb = nullptr;
-                if (gp_frames_to_10bit(fin, s, &cb, eerr)) { fprintf(stderr, "10-bit conversion: %s\n", eerr.c_str()); encFail++; delete job; return; }
+                if (gp_frames_to_10bit(fin, s, &cb, eerr)) { fprintf(stderr, "10-bit conversion: %s\n", eerr.c_str()); cancel(); encFail++; return; }
                 if (cb) { fbHeld.push_back(cb); fbConv++; }
             }
             if (fin.empty()) {
                 // --lossless: ingest batches whose JPEGs were all skipped; holding them filled ingest's in-flight limit
                 // and stalled the list (100 JPEGs: hung after about 75 skips)
-                for (auto &b : held) ingest_release_batch(ictx, b.batch_id, s);
-                for (uint8_t *d : fbHeld) hipFreeAsync(d, s);   // (--trim: fallback frames that were all blank)
-                delete job;
+                held.clear();
+                fallback.release();   // (--trim: fallback frames that were all blank)
                 bool idle;
                 {
                     std::lock_guard<std::mutex> lk(inMu);
@@ -936,7 +1017,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
             // lossless batches may mix 8- and 10-bit frames (16-bit PNGs, --ycgco-re): the 10-bit ones get their own encode
             if (cfg.lossless && std::any_of(fin.begin(), fin.end(), [](const GpFrameIn &f) { return f.bitDepth == 10; }) &&
                 std::any_of(fin.begin(), fin.end(), [](const GpFrameIn &f) { return f.bitDepth != 10; })) {
-                Job *jd = new Job;
+                auto jd = std::make_unique<Job>(s);
                 std::vector<GpFrameIn> f10, f8, a8;
                 std::vector<std::vector<uint8_t>> i8;
                 std::vector<int> o8;
@@ -951,18 +1032,19 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                     }
                 }
                 GpTimes t10;
-                if (E->encode(f10, jd->outs, t10, eerr, s, gpuEntropy ? &jd->dev : nullptr) || !encodeAlpha(jd, ea, s, eerr)) {
-                    fprintf(stderr, "encode: %s\n", eerr.c_str()); oomHint(eerr); encFail++; delete jd; delete job; return;
+                if (E->encode(f10, jd->outs, t10, eerr, s, gpuEntropy ? &jd->dev : nullptr) || !encodeAlpha(jd.get(), ea, s, eerr)) {
+                    encodeFailed(); return;
                 }
-                if (t10.dpRepaired) warnNet(jd, false);
+                if (t10.dpRepaired) warnNet(jd.get(), false);
                 {
                     std::lock_guard<std::mutex> lk2(aggMu);
+                    A.pack += t10.pack;
                     A.analysis += t10.analysis; A.recon += t10.recon; A.gpuTotal += t10.total; A.blocks += t10.blocks; A.dpRepaired += t10.dpRepaired;
                     A.peakDev = std::max(A.peakDev, t10.deviceBytes);
                     A.images += f10.size();
                     for (auto &f : f10) A.pixels += (uint64_t)f.W * f.H;
                 }
-                push(jd);
+                if (!queue.push(std::move(jd))) return;
                 fin.swap(f8); job->iccs.swap(i8); job->orients.swap(o8); job->names.swap(n8); job->afin.swap(a8);
             }
             // size-adaptive effort: small images go to a second encoder with cfg.Psmall (own job)
@@ -971,7 +1053,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 for (size_t i = 0; i < fin.size(); i++)
                     if ((double)fin[i].W * fin[i].H < bcfg.smallMp * 1e6) sm.push_back((int)i);
                 if (!sm.empty()) {
-                    Job *js = new Job;
+                    auto js = std::make_unique<Job>(s);
                     std::vector<GpFrameIn> fs;
                     std::vector<char> isSmall(fin.size(), 0);
                     for (int i : sm) {
@@ -983,18 +1065,19 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                         js->afin.push_back(job->afin[i]);
                     }
                     GpTimes ts2;
-                    if (Es->encode(fs, js->outs, ts2, eerr, s, gpuEntropy ? &js->dev : nullptr) || !encodeAlpha(js, ea, s, eerr)) {
-                        fprintf(stderr, "encode: %s\n", eerr.c_str()); oomHint(eerr); encFail++; delete js; delete job; return;
+                    if (Es->encode(fs, js->outs, ts2, eerr, s, gpuEntropy ? &js->dev : nullptr) || !encodeAlpha(js.get(), ea, s, eerr)) {
+                        encodeFailed(); return;
                     }
-                    if (ts2.dpRepaired) warnNet(js, false);
+                    if (ts2.dpRepaired) warnNet(js.get(), false);
                     {
                         std::lock_guard<std::mutex> lk2(aggMu);
+                        A.pack += ts2.pack;
                         A.analysis += ts2.analysis; A.recon += ts2.recon; A.gpuTotal += ts2.total; A.blocks += ts2.blocks; A.dpRepaired += ts2.dpRepaired;
                         A.peakDev = std::max(A.peakDev, ts2.deviceBytes);
                         A.images += fs.size();
                         for (auto &f : fs) A.pixels += (uint64_t)f.W * f.H;
                     }
-                    push(js);
+                    if (!queue.push(std::move(js))) return;
                     std::vector<GpFrameIn> fl, al;
                     std::vector<std::vector<uint8_t>> il;
                     std::vector<std::string> nl;
@@ -1012,20 +1095,25 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 }
             }
             if (fin.empty()) {   // every image of this batch was small: nothing left for the main encoder
-                for (auto &b : held) ingest_release_batch(ictx, b.batch_id, s);
-                for (uint8_t *d : fbHeld) hipFreeAsync(d, s);
+                const double elapsed = now_ms() - ts;
+                held.clear();
                 gpuFallbackA += (int)fbHeld.size() - fbConv;
-                delete job;
+                fallback.release();
+                {
+                    std::lock_guard<std::mutex> lk2(aggMu);
+                    A.encodeWall += elapsed;
+                    A.batches++;
+                }
                 continue;
             }
-            if (E->encode(fin, job->outs, tm, eerr, s, gpuEntropy ? &job->dev : nullptr) || !encodeAlpha(job, ea, s, eerr)) {
-                fprintf(stderr, "encode: %s\n", eerr.c_str()); oomHint(eerr); encFail++; delete job; return;
+            if (E->encode(fin, job->outs, tm, eerr, s, gpuEntropy ? &job->dev : nullptr) || !encodeAlpha(job.get(), ea, s, eerr)) {
+                encodeFailed(); return;
             }
-            if (tm.dpRepaired) warnNet(job, false);
+            if (tm.dpRepaired) warnNet(job.get(), false);
             const double te = now_ms() - ts;
-            for (auto &b : held) ingest_release_batch(ictx, b.batch_id, s);
-            for (uint8_t *d : fbHeld) hipFreeAsync(d, s);
+            held.clear();
             gpuFallbackA += (int)fbHeld.size() - fbConv;
+            fallback.release();
             {
                 std::lock_guard<std::mutex> lk2(aggMu);
                 A.encodeWall += te;
@@ -1037,73 +1125,59 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 A.batches++;
                 for (auto &f : fin) A.pixels += (uint64_t)f.W * f.H;
             }
-            push(job);
+            if (!queue.push(std::move(job))) return;
         }
     };
-    std::vector<GpEncoder *> encs;
-    std::vector<hipStream_t> streams;
     std::vector<std::thread> encThreads;
+    auto finishEntropy = [&]() {
+        queue.close();
+        for (auto &t : entThreads)
+            if (t.joinable()) t.join();
+        // Cancelled jobs may have submitted frees to their producer streams.
+        // No producer or consumer may submit another free after both joins.
+        if (queue.cancelled()) {
+            for (int k = 0; k < nEnc; ++k) {
+                auto s = lanes[k].stream;
+                const auto rc = AV1G_HIP_CHECK(av1g_hip::synchronize(s));
+                if (rc != hipSuccess) {
+                    fprintf(stderr, "cancelled encoder stream cleanup: HIP %d\n", (int)rc);
+                    entFail++;
+                }
+            }
+        }
+    };
     // every return from here on (error returns too) joins the threads first: a joinable std::thread's destructor calls
     // std::terminate.  Encoders first (they may still push to the entropy queue), then the fallback decoder, then the
     // entropy threads once the queue is closed (they finish the jobs already queued).  No-op after the normal joins.
     struct JoinAll {
         std::function<void()> f;
-        ~JoinAll() { f(); }
+        ~JoinAll() { if (f) f(); }
     } joinAll{[&]() {
         for (auto &t : encThreads)
             if (t.joinable()) t.join();
         ingestDrained = true;
         if (fbThread.joinable()) fbThread.join();
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            done = true;
-        }
-        cv.notify_all();
-        for (auto &t : entThreads)
-            if (t.joinable()) t.join();
+        finishEntropy();
     }};
-    for (int k = 0; k < nEnc; k++) {
-        GpEncoder *E = k == 0 ? &enc : new GpEncoder;
-        if (k > 0 && E->init(bcfg, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
-        hipStream_t s = es;
-        if (k > 0) hipStreamCreateWithFlags(&s, hipStreamNonBlocking);
-        encs.push_back(E);
-        streams.push_back(s);
-    }
-    std::vector<GpEncoder *> encsSmall(nEnc, nullptr);
-    if (bcfg.smallMp > 0) {
-        GpConfig cs = bcfg;
-        cs.P = bcfg.Psmall;
-        cs.an = bcfg.anSmall;
-        for (int k = 0; k < nEnc; k++) {
-            encsSmall[k] = new GpEncoder;
-            if (encsSmall[k]->init(cs, err)) { fprintf(stderr, "init: %s\n", err.c_str()); return 1; }
-        }
-    }
     encLive = nEnc;
     for (int k = 0; k < nEnc; k++)
         encThreads.emplace_back([&, k]() {
-            encLoop(encs[k], encsSmall[k], streams[k]);
+            encLoop(lanes[k]);
             encLive--;
             fbCv.notify_all();
         });
     for (auto &t : encThreads) t.join();
     ingestDrained = true;
     fbThread.join();
-    for (auto &F : fbReady) hipFree(F.d);   // only left over after an encoder failure
-    if (encFail) return 1;
-    {
-        std::unique_lock<std::mutex> lk(mu);
-        done = true;
-    }
-    cv.notify_all();
-    for (auto &t : entThreads) t.join();
-    if (entFail) return 1;
+    for (auto &F : fbReady) AV1G_HIP_CHECK(av1g_hip::releaseCompleted(F.d));   // only left over after an encoder failure
+    finishEntropy();
+    joinAll.f = {};   // normal joins are complete, including cancellation cleanup
+    if (encFail || entFail || queue.cancelled()) return 1;
     const int cpuFallback = cpuFallbackA.load(), gpuFallback = gpuFallbackA.load();
     const double wall = now_ms() - t0, cpu = cpu_ms() - c0;
     ingest_stats is;
     ingest_get_stats(ictx, &is);
-    ingest_destroy(ictx);
+    ingest.reset();
     gp_pinned_free_exited();
     const double mp = A.pixels / 1e6;
     fprintf(stderr,
@@ -1138,7 +1212,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
         for (int k = 0; k < 9; k++) fprintf(stderr, " %s %.1f%%", ph[k], tot ? 100.0 * A.prof[k] / tot : 0.0);
         fprintf(stderr, "\n");
         int sms = 0;
-        hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, 0);
+        AV1G_HIP_CHECK(hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, 0));
         fprintf(stderr, "[av1gpu] recon CTA-cycles %.3g = %.1f%% of %d SMs x %d CTAs x %.1f GHz x recon %.0f ms\n", (double)tot,
                 100.0 * tot / ((double)sms * rcCtas * clk * 1e6 * A.recon), sms, rcCtas, clk, A.recon);
     }

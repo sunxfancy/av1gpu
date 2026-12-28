@@ -1,3 +1,4 @@
+#include "../include/av1g/hip_check.h"
 // av1core: GPU deblocking + CDEF on the reconstruction, bit-exact with the decoder.
 // The kernels are thin wrappers around the shared host/device code in av1g/postfilter.h (CDEF: a 64x64 tile in
 // shared memory around av1g_cdef_filter), instantiated per bit depth (f.bitDepth: 8-bit planes, or uint16_t
@@ -166,10 +167,10 @@ extern "C" void av1g_gpu_pf_attach(const av1g_frame_params *fp, void *d_scratch,
 extern "C" int av1g_gpu_pf_prepare(const av1g_frame_params *fp, const av1g_block *d_blocks, uint32_t n_blocks, void *d_scratch,
                                    av1g_pf_frame *f, hipStream_t stream) {
     av1g_gpu_pf_attach(fp, d_scratch, f);
-    hipError_t e = hipMemsetAsync(f->cdefIdx, 0xFF, (size_t)f->sbCols * f->sbRows, stream);
+    hipError_t e = AV1G_HIP_CHECK(hipMemsetAsync(f->cdefIdx, 0xFF, (size_t)f->sbCols * f->sbRows, stream));
     if (e != hipSuccess) return (int)e;
-    if (n_blocks) k_mark<<<(n_blocks + 127) / 128, 128, 0, stream>>>(*f, d_blocks, n_blocks);
-    return (int)hipGetLastError();
+    if (n_blocks) k_mark<<<(n_blocks + 127) / 128, 128, 0, stream>>>(*f, d_blocks, n_blocks), AV1G_HIP_LAUNCHED("k_mark", stream);
+    return (int)av1g_hip::last(__FILE__, __LINE__);
 }
 
 extern "C" int av1g_gpu_deblock(const av1g_pf_frame *f, hipStream_t stream) {
@@ -177,9 +178,9 @@ extern "C" int av1g_gpu_deblock(const av1g_pf_frame *f, hipStream_t stream) {
     const dim3 blk(32, 4);
     const dim3 grid((f->MiCols + 31) / 32, (f->MiRows + 3) / 4, f->mono ? 1 : 3);
     for (int pass = 0; pass < 2; pass++) {
-        if (f->bitDepth == 10) k_deblock<10><<<grid, blk, 0, stream>>>(*f, pass);
-        else k_deblock<8><<<grid, blk, 0, stream>>>(*f, pass);
-        const hipError_t e = hipGetLastError();
+        if (f->bitDepth == 10) k_deblock<10><<<grid, blk, 0, stream>>>(*f, pass), AV1G_HIP_LAUNCHED("k_deblock", stream);
+        else k_deblock<8><<<grid, blk, 0, stream>>>(*f, pass), AV1G_HIP_LAUNCHED("k_deblock", stream);
+        const hipError_t e = av1g_hip::last(__FILE__, __LINE__);
         if (e != hipSuccess) return (int)e;
     }
     return 0;
@@ -188,9 +189,9 @@ extern "C" int av1g_gpu_deblock(const av1g_pf_frame *f, hipStream_t stream) {
 extern "C" int av1g_gpu_cdef_dir(const av1g_pf_frame *f, hipStream_t stream) {
     const dim3 blk(16, 8);
     const dim3 grid(((f->MiCols >> 1) + 15) / 16, ((f->MiRows >> 1) + 7) / 8);
-    if (f->bitDepth == 10) k_cdef_dir<10><<<grid, blk, 0, stream>>>(*f);
-    else k_cdef_dir<8><<<grid, blk, 0, stream>>>(*f);
-    return (int)hipGetLastError();
+    if (f->bitDepth == 10) k_cdef_dir<10><<<grid, blk, 0, stream>>>(*f), AV1G_HIP_LAUNCHED("k_cdef_dir", stream);
+    else k_cdef_dir<8><<<grid, blk, 0, stream>>>(*f), AV1G_HIP_LAUNCHED("k_cdef_dir", stream);
+    return (int)av1g_hip::last(__FILE__, __LINE__);
 }
 
 extern "C" int av1g_gpu_cdef(const av1g_pf_frame *f, uint8_t *const d_out[3], const int out_stride[3], hipStream_t stream) {
@@ -202,11 +203,11 @@ extern "C" int av1g_gpu_cdef(const av1g_pf_frame *f, uint8_t *const d_out[3], co
     const unsigned nsb = (unsigned)(f->sbCols * f->sbRows);
     const bool s444 = !f->mono && !f->ssx;
     if (f->bitDepth == 10) {
-        if (s444) k_cdef<10, 0><<<nsb, 256, 0, stream>>>(*f, o);
-        else k_cdef<10, 1><<<nsb, 256, 0, stream>>>(*f, o);
+        if (s444) k_cdef<10, 0><<<nsb, 256, 0, stream>>>(*f, o), AV1G_HIP_LAUNCHED("k_cdef", stream);
+        else k_cdef<10, 1><<<nsb, 256, 0, stream>>>(*f, o), AV1G_HIP_LAUNCHED("k_cdef", stream);
     } else {
-        if (s444) k_cdef<8, 0><<<nsb, 256, 0, stream>>>(*f, o);
-        else k_cdef<8, 1><<<nsb, 256, 0, stream>>>(*f, o);
+        if (s444) k_cdef<8, 0><<<nsb, 256, 0, stream>>>(*f, o), AV1G_HIP_LAUNCHED("k_cdef", stream);
+        else k_cdef<8, 1><<<nsb, 256, 0, stream>>>(*f, o), AV1G_HIP_LAUNCHED("k_cdef", stream);
     }
-    return (int)hipGetLastError();
+    return (int)av1g_hip::last(__FILE__, __LINE__);
 }

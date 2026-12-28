@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // open-loop analysis kernels (4x4, 4x8, 8x4, 8x8, 4x16, 16x4) and the live 16x16 cells they take their blocks from.
 #include "kernels.h"
 #include "dev_common.hiph"
@@ -56,10 +57,10 @@ __global__ void k_live16(GpBatch B, GpParams P, GpLive L) {
 
 void gp_launch_live16(const GpBatch &B, const GpParams &P, const GpLive &L, hipStream_t st, int bd) {
     if (!L.cell) return;
-    hipMemsetAsync(L.count, 0, sizeof(uint32_t), st);
+    AV1G_HIP_CHECK(hipMemsetAsync(L.count, 0, sizeof(uint32_t), st));
     if (!L.nCells) return;
-    if (bd == 10) k_live16<10><<<(L.nCells + 127) / 128, 128, 0, st>>>(B, P, L);
-    else k_live16<8><<<(L.nCells + 127) / 128, 128, 0, st>>>(B, P, L);
+    if (bd == 10) k_live16<10><<<(L.nCells + 127) / 128, 128, 0, st>>>(B, P, L), AV1G_HIP_LAUNCHED("k_live16", st);
+    else k_live16<8><<<(L.nCells + 127) / 128, 128, 0, st>>>(B, P, L), AV1G_HIP_LAUNCHED("k_live16", st);
 }
 
 // the staged analysis' MODE 1 kernels (k_an_x.cu), for a shape whose GpAnX is on
@@ -73,8 +74,8 @@ static void launch_an(const GpBatch &B, const GpParams &P, const GpLive &L, uint
     uint32_t grid = (n + NW - 1) / NW;
     // non-persistent grid: short CTAs let the hardware scheduler interleave other streams (recon wavefronts)
     if (grid > (1u << 30)) grid = 1u << 30;
-    if (bd == 10) k_analysis<W, H, BS, NW, 10><<<grid, NW * 32, 0, st>>>(B, P, n, L, GpAnX{});
-    else k_analysis<W, H, BS, NW, 8><<<grid, NW * 32, 0, st>>>(B, P, n, L, GpAnX{});
+    if (bd == 10) k_analysis<W, H, BS, NW, 10><<<grid, NW * 32, 0, st>>>(B, P, n, L, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis", st);
+    else k_analysis<W, H, BS, NW, 8><<<grid, NW * 32, 0, st>>>(B, P, n, L, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis", st);
 }
 
 // x (may be null): the shape's options of the staged analysis; its MODE 1 kernel (k_an_x.cu) when it sets any
@@ -85,11 +86,11 @@ static void launch_small(const GpBatch &B, const GpParams &P, const GpLive &L, u
     if (an_x_on(x)) { gp_launch_an_x(B, P, BS, n, L, st, bd, *x); return; }
     const uint32_t grid = (n + 127) / 128;
     if constexpr (W == 4 && H <= 8) {   // 4x4, 4x8: 6 CTAs per SM (k_analysis_small.cuh)
-        if (bd == 10) k_analysis_small6<W, H, BS, 10><<<grid, 128, 0, st>>>(B, P, n, L, GpAnX{});
-        else k_analysis_small6<W, H, BS, 8><<<grid, 128, 0, st>>>(B, P, n, L, GpAnX{});
+        if (bd == 10) k_analysis_small6<W, H, BS, 10><<<grid, 128, 0, st>>>(B, P, n, L, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis_small6", st);
+        else k_analysis_small6<W, H, BS, 8><<<grid, 128, 0, st>>>(B, P, n, L, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis_small6", st);
     } else {
-        if (bd == 10) k_analysis_small<W, H, BS, 10><<<grid, 128, 0, st>>>(B, P, n, L, GpAnX{});
-        else k_analysis_small<W, H, BS, 8><<<grid, 128, 0, st>>>(B, P, n, L, GpAnX{});
+        if (bd == 10) k_analysis_small<W, H, BS, 10><<<grid, 128, 0, st>>>(B, P, n, L, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis_small", st);
+        else k_analysis_small<W, H, BS, 8><<<grid, 128, 0, st>>>(B, P, n, L, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis_small", st);
     }
 }
 

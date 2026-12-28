@@ -1,3 +1,7 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
+#include "av1g/hip_pool.h"
+#include "hip_lifetime.h"
 // host orchestration of one batch (all frames in flight on the GPU at once).
 
 #include <hip/hip_runtime.h>
@@ -35,7 +39,7 @@ int gp_staged_prepare();
     do {                                                                                          \
         hipError_t e_ = (x);                                                                     \
         if (e_ != hipSuccess) {                                                                  \
-            err = std::string("HIP: ") + hipGetErrorString(e_) + " at " #x " (" + __FILE__ + ":" + \
+            err = std::string("HIP ") + std::to_string((int)e_) + ": " + hipGetErrorString(e_) + " at " #x " (" + __FILE__ + ":" + \
                   std::to_string(__LINE__) + ")";                                                 \
             return -1;                                                                            \
         }                                                                                         \
@@ -102,21 +106,28 @@ av1g_decision_record GpFrameOut::record() {
 static hipError_t gp_vb_lut_row(uint8_t *d_luts, int base, int strength, int bd, hipStream_t st) {
     uint8_t row[1024];
     for (int v = 0; v < 1024; v++) row[v] = (uint8_t)(base == 0 ? 0 : av1f_varboost_qindex(base, (unsigned)v, strength, bd == 10 ? 10 : 8));
-    hipError_t e = hipMemsetAsync(d_luts, 0, 256 * 1024, st);
-    if (e == hipSuccess) e = hipMemcpyAsync(d_luts + (size_t)base * 1024, row, sizeof row, hipMemcpyHostToDevice, st);
-    if (e == hipSuccess) e = hipStreamSynchronize(st);   // row is on the stack
+    hipError_t e = AV1G_HIP_CHECK(hipMemsetAsync(d_luts, 0, 256 * 1024, st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(d_luts + (size_t)base * 1024, row, sizeof row, hipMemcpyHostToDevice, st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(av1g_hip::synchronize(st));   // row is on the stack
     return e;
 }
 
 GpEncoder::GpEncoder() { memset(ev_, 0, sizeof ev_); memset(evx_, 0, sizeof evx_); }
 GpEncoder::~GpEncoder() {
-    for (auto &e : ev_)
-        if (e) hipEventDestroy(e);
-    for (auto &e : evx_)
-        if (e) hipEventDestroy(e);
-    if (hiSt_) hipStreamDestroy(hiSt_);
-    if (vbLuts_) hipFree(vbLuts_);
-    if (vbLuts10_) hipFree(vbLuts10_);
+    // No completion proof: keep the stream and its referenced resources alive.
+    if (reconUnjoined_) return;
+    auto cleanup = [](hipError_t rc, const char *what) {
+        if (rc != hipSuccess) fprintf(stderr, "%s cleanup: HIP %d (%s)\n", what, (int)rc, hipGetErrorString(rc));
+    };
+    if (vbLuts10_) cleanup(AV1G_HIP_CHECK(hipFree(vbLuts10_)), "10-bit LUT");
+    if (vbLuts_) cleanup(AV1G_HIP_CHECK(hipFree(vbLuts_)), "LUT");
+    if (hiSt_) cleanup(AV1G_HIP_CHECK(av1g_hip::destroyStream(hiSt_)), "recon stream");
+    auto destroy = [&](auto &events) {
+        for (size_t i = sizeof(events) / sizeof(events[0]); i > 0; --i)
+            if (events[i - 1]) cleanup(AV1G_HIP_CHECK(hipEventDestroy(events[i - 1])), "encoder event");
+    };
+    destroy(evx_);
+    destroy(ev_);
 }
 
 // k_dp (k_dp.cuh) takes the cheapest partition of finite J at every node; at a node with none it keeps
@@ -222,6 +233,7 @@ int gp_check_partitions(const GpParams &P, std::string &err) {
 }
 
 int GpEncoder::init(const GpConfig &cfg, std::string &err) {
+    if (reconUnjoined_ || ev_[0]) { err = "encoder already initialized or quarantined"; return -1; }
     cfg_ = cfg;
     // candidate counts clamped as av1gpu's parser does (K <= 0 from a library caller left every record without a
     // candidate, but with a finite J where the tx search ran)
@@ -279,23 +291,25 @@ int GpEncoder::init(const GpConfig &cfg, std::string &err) {
         err = "staged analysis table upload failed";
         return -1;
     }
-    for (auto &e : ev_) GPCK(hipEventCreate(&e));
-    for (auto &e : evx_) GPCK(hipEventCreateWithFlags(&e, hipEventDisableTiming));
+    for (auto &e : ev_)
+        GPCK(av1gpu::acquireHip(e, [](auto p) { return AV1G_HIP_CHECK(hipEventCreate(p)); }));
+    for (auto &e : evx_)
+        GPCK(av1gpu::acquireHip(e, [](auto p) { return AV1G_HIP_CHECK(hipEventCreateWithFlags(p, hipEventDisableTiming)); }));
     {
         int lo = 0, hi = 0;
-        hipDeviceGetStreamPriorityRange(&lo, &hi);
-        GPCK(hipStreamCreateWithPriority(&hiSt_, hipStreamNonBlocking, hi));
+        GPCK(AV1G_HIP_CHECK(hipDeviceGetStreamPriorityRange(&lo, &hi)));
+        GPCK(av1gpu::acquireHip(hiSt_, [&](auto p) { return AV1G_HIP_CHECK(hipStreamCreateWithPriority(p, hipStreamNonBlocking, hi)); }));
     }
     if (cfg_.vb) {
-        GPCK(hipMalloc(&vbLuts_, 256 * 1024));
+        GPCK(av1gpu::acquireHip(vbLuts_, [](auto p) { return AV1G_HIP_CHECK(hipMalloc(p, 256 * 1024)); }));
         GPCK(gp_vb_lut_row(vbLuts_, cfg_.qindex, cfg_.vbStrength, 8, 0));
-        GPCK(hipDeviceSynchronize());
+        GPCK(AV1G_HIP_CHECK(hipDeviceSynchronize()));
     }
     // keep freed stream-ordered allocations cached between batches
     hipMemPool_t pool;
-    if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess) {
+    if (!av1g_hip::workspaceActive() && AV1G_HIP_PROBE(hipErrorNotSupported, hipDeviceGetDefaultMemPool(&pool, 0)) == hipSuccess) {
         uint64_t thr = UINT64_MAX;
-        hipMemPoolSetAttribute(pool, hipMemPoolAttrReleaseThreshold, &thr);
+        AV1G_HIP_CHECK(hipMemPoolSetAttribute(pool, hipMemPoolAttrReleaseThreshold, &thr));
     }
     return 0;
 }
@@ -304,20 +318,54 @@ namespace {
 struct Alloc {
     std::vector<void *> ptrs;
     hipStream_t st;
+    const bool &unjoined;
+    Alloc(hipStream_t stream, const bool &pending) : st(stream), unjoined(pending) {}
+    Alloc(const Alloc &) = delete;
+    Alloc &operator=(const Alloc &) = delete;
+    ~Alloc() { if (!unjoined) release(); }
     size_t bytes = 0;
+    const bool pooled = av1g_hip::workspaceActive();
+    av1g_hip::ScratchPage page;
+
+    hipError_t reserve(void *&v, size_t n) {
+        const bool small = pooled && n <= av1g_hip::ScratchPage::small;
+        if (small) {
+            if (auto addr = page.take(n)) {
+                v = reinterpret_cast<void *>(addr);
+                return hipSuccess;
+            }
+        }
+        void *base = nullptr;
+        const auto rc = AV1G_HIP_CHECK(av1g_hip::allocate(&base, small ? av1g_hip::ScratchPage::bytes : n, st));
+        if (rc != hipSuccess) return rc;
+        ptrs.push_back(base);
+        if (small) {
+            page.reset(reinterpret_cast<uintptr_t>(base));
+            v = reinterpret_cast<void *>(page.take(n));
+        } else {
+            v = base;
+        }
+        return hipSuccess;
+    }
     template <class T>
     hipError_t get(T *&p, size_t n) {
         void *v = nullptr;
-        hipError_t e = hipMallocAsync(&v, std::max<size_t>(n, 1) * sizeof(T), st);
-        if (e == hipSuccess) { ptrs.push_back(v); bytes += n * sizeof(T); }
+        if (n > SIZE_MAX / sizeof(T)) return hipErrorOutOfMemory;
+        hipError_t e = reserve(v, std::max<size_t>(n, 1) * sizeof(T));
+        if (e == hipSuccess) bytes += n * sizeof(T);
         // debug: GP_POISON=<byte> fills every allocation (uninitialised-read detector)
         static const char *poison = getenv("GP_POISON");
-        if (e == hipSuccess && poison) e = hipMemsetAsync(v, atoi(poison), std::max<size_t>(n, 1) * sizeof(T), st);
+        if (e == hipSuccess && poison) e = AV1G_HIP_CHECK(hipMemsetAsync(v, atoi(poison), std::max<size_t>(n, 1) * sizeof(T), st));
         p = (T *)v;
         return e;
     }
-    void release() {
-        for (void *p : ptrs) hipFreeAsync(p, st);
+    void release(bool completed = false) {
+        page.reset(0);
+        for (void *p : ptrs) {
+            const auto rc = completed && pooled ? AV1G_HIP_CHECK(av1g_hip::releaseCompleted(p))
+                                                : AV1G_HIP_CHECK(av1g_hip::retire(p, st));
+            if (rc != hipSuccess) fprintf(stderr, "free encoder workspace: HIP %d\n", (int)rc);
+        }
         ptrs.clear();
     }
 };
@@ -325,6 +373,7 @@ struct Alloc {
 
 int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> &out, GpTimes &t, std::string &err,
                       hipStream_t st, GpDevRecords *dev) {
+    if (reconUnjoined_) { err = "reconstruction completion unknown; encoder quarantined"; return -1; }
     t = GpTimes();
     const int n = (int)in.size();
     out.assign(n, GpFrameOut());
@@ -337,7 +386,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         Pll.splitBias = 1.f; Pll.lambdaMul = 1.f; Pll.pruneFlat = 0.f; Pll.pruneVar = 0.f; Pll.filterIntra = 1;
     }
     const GpParams &P = ll ? Pll : cfg_.P;
-    hipEventRecord(ev_[0], st);
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[0], st)));
     std::vector<GpImage> imgs(n);
     std::vector<av1f_tuneiq_frame> tiq(n);
     uint32_t shTotal[GP_NSHAPES] = {0};
@@ -453,8 +502,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         blkTotal += shTotal[s];
     }
     // ---- device allocations ----
-    Alloc A;
-    A.st = st;
+    Alloc A(st, reconUnjoined_);
     size_t planeBytes = 0, miTotal = 0, ctxTotal = 0, sbqTotal = 0;
     bool any444 = false, any420 = false, anyMono = false;
     for (int i = 0; i < n; i++) {
@@ -478,14 +526,23 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     // (the four the entropy stage reads first, the UV mode map, which it does not, after them or in the arena)
     const bool keepMaps = dev && !ll;
     uint8_t *mapsMem = nullptr, *dUV = nullptr;
-    struct MapsGuard {   // frees the kept maps on an error return (set to null once dev owns them)
+    struct RecordGuard {   // Keep ownership until the device records take over.
         uint8_t *&p;
         hipStream_t s;
-        ~MapsGuard() { if (p) hipFreeAsync(p, s); }
-    } mapsGuard{mapsMem, st};
+        const bool &unjoined;
+        const char *name;
+        ~RecordGuard() {
+            if (p && !unjoined) {
+                const auto rc = AV1G_HIP_CHECK(av1g_hip::retire(p, s));
+                if (rc != hipSuccess) fprintf(stderr, "free %s: HIP %d\n", name, (int)rc);
+            }
+        }
+    } mapsGuard{mapsMem, st, reconUnjoined_, "maps"};
     const size_t mapsAt = (miTotal * 4 + 255) & ~(size_t)255;
     if (keepMaps) {
-        GPCK(hipMallocAsync((void **)&mapsMem, mapsAt + ctxTotal * 2, st));
+        GPCK(av1gpu::acquireHip(mapsMem, [&](auto p) {
+            return AV1G_HIP_CHECK(av1g_hip::allocate((void **)p, mapsAt + ctxTotal * 2, st));
+        }));
         dMaps = mapsMem;
         dCtx = mapsMem + mapsAt;
         GPCK(A.get(dUV, miTotal));
@@ -494,9 +551,9 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         GPCK(A.get(dCtx, ctxTotal * 2));
         dUV = dMaps + 4 * miTotal;
     }
-    GPCK(hipMemsetAsync(dMaps, 0, miTotal * 4, st));
-    GPCK(hipMemsetAsync(dUV, 0, miTotal, st));
-    GPCK(hipMemsetAsync(dCtx, 0, ctxTotal * 2, st));
+    GPCK(AV1G_HIP_CHECK(hipMemsetAsync(dMaps, 0, miTotal * 4, st)));
+    GPCK(AV1G_HIP_CHECK(hipMemsetAsync(dUV, 0, miTotal, st)));
+    GPCK(AV1G_HIP_CHECK(hipMemsetAsync(dCtx, 0, ctxTotal * 2, st)));
     std::vector<uint8_t> hSbq;
     const bool anySbq = !ll && cfg_.deltaq && std::any_of(in.begin(), in.end(), [](const GpFrameIn &f) { return !f.sbQ.empty(); });
     if (anySbq) {
@@ -532,7 +589,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
             }
         }
     }
-    if (anySbq) GPCK(hipMemcpyAsync(dSbq, hSbq.data(), sbqTotal, hipMemcpyHostToDevice, st));
+    if (anySbq) GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dSbq, hSbq.data(), sbqTotal, hipMemcpyHostToDevice, st)));
     if (P.pruneFlat > 0.f) {
         size_t cells = 0;
         for (int i = 0; i < n; i++) cells += (size_t)((imgs[i].MiCols + 3) / 4) * ((imgs[i].MiRows + 3) / 4);
@@ -564,8 +621,8 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         }
         if (getenv("GP_DEBUG_SSIM")) {
             std::vector<float> h(cells);
-            hipMemcpyAsync(h.data(), dS, cells * 4, hipMemcpyDeviceToHost, st);
-            hipStreamSynchronize(st);
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(h.data(), dS, cells * 4, hipMemcpyDeviceToHost, st)));
+            GPCK(AV1G_HIP_CHECK(av1g_hip::synchronize(st)));
             float mn = 1e9f, mx = -1e9f;
             double s = 0;
             for (float v : h) { mn = std::min(mn, v); mx = std::max(mx, v); s += v; }
@@ -588,9 +645,9 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         av1f_vb_desc *dVd;
         GPCK(A.get(dVd, n));
         GPCK(A.get(dSbq, sbqTotal));
-        GPCK(hipMemcpyAsync(dVd, vd.data(), n * sizeof(av1f_vb_desc), hipMemcpyHostToDevice, st));
+        GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dVd, vd.data(), n * sizeof(av1f_vb_desc), hipMemcpyHostToDevice, st)));
         if (bd == 10 && !vbLuts10_) {   // 10-bit LUTs on first use (libaom's 10-bit q tables)
-            GPCK(hipMalloc(&vbLuts10_, 256 * 1024));
+            GPCK(av1gpu::acquireHip(vbLuts10_, [](auto p) { return AV1G_HIP_CHECK(hipMalloc(p, 256 * 1024)); }));
             if (gp_vb_lut_row(vbLuts10_, cfg_.qindex, cfg_.vbStrength, 10, st)) { err = "variance-boost LUT failed"; A.release(); return -1; }
         }
         if (bd == 10)
@@ -620,6 +677,31 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     GPCK(A.get(B.leafCountW, nSb));
     GPCK(A.get(B.leaves, (size_t)nSb * GP_MAX_LEAVES));
     GPCK(A.get(B.sbJ, nSb));
+    // Decode order is known before reconstruction. Only record counts depend on k_recon.
+    std::vector<GpPackOrder> order;
+    order.reserve(nSb);
+    uint32_t tileIndex = 0;
+    for (int i = 0; i < n; ++i) {
+        const auto &I = imgs[i];
+        const auto &T = tiles[i];
+        for (uint32_t tr = 0; tr < T.rows; ++tr)
+            for (uint32_t tc = 0; tc < T.cols; ++tc, ++tileIndex)
+                for (uint32_t row = T.mi_row_starts[tr]; row < T.mi_row_starts[tr + 1]; row += 16)
+                    for (uint32_t col = T.mi_col_starts[tc]; col < T.mi_col_starts[tc + 1]; col += 16)
+                        order.push_back({I.sbBase + (row >> 4) * I.sbCols + (col >> 4), tileIndex});
+    }
+    GpPackOrder *dOrder;
+    GpPackPrefix *dPrefix, *dImageStarts;
+    GpPackOff *dPo;
+    uint8_t *scanScratch;
+    size_t scanBytes = 0;
+    GPCK(gp_pack_scan_storage(scanBytes, nSb, st));
+    GPCK(A.get(scanScratch, std::max<size_t>(1, scanBytes)));
+    GPCK(A.get(dOrder, nSb));
+    GPCK(A.get(dPrefix, size_t(nSb) + 1));
+    GPCK(A.get(dImageStarts, n + 1));
+    GPCK(A.get(dPo, nSb));
+    GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dOrder, order.data(), nSb * sizeof(GpPackOrder), hipMemcpyHostToDevice, st)));
     GPCK(A.get(B.sbOut, nSb));
     GPCK(A.get(B.oBlocks, (size_t)nSb * GP_MAX_LEAVES));
     GPCK(A.get(B.oBlockTxb, (size_t)nSb * GP_MAX_LEAVES));
@@ -664,7 +746,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         GPCK(A.get(dCs, n + 1));
         GPCK(A.get(live.cell, 2 * (size_t)live.nCells));
         GPCK(A.get(live.count, 1));
-        GPCK(hipMemcpyAsync(dCs, cellStart.data(), (n + 1) * sizeof(uint32_t), hipMemcpyHostToDevice, st));
+        GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dCs, cellStart.data(), (n + 1) * sizeof(uint32_t), hipMemcpyHostToDevice, st)));
         live.cellStart = dCs;
     }
     unsigned long long *dScCnt = nullptr;
@@ -684,25 +766,25 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     if (palOn && (!ll || anySct)) GPCK(palSlots());
     GPCK(A.get(B.stats, 16));
     GPCK(A.get(B.prof, 16));
-    GPCK(hipMemsetAsync(B.prof, 0, 16 * sizeof(unsigned long long), st));
+    GPCK(AV1G_HIP_CHECK(hipMemsetAsync(B.prof, 0, 16 * sizeof(unsigned long long), st)));
     B.sbCyc = nullptr;
     if (P.profile && getenv("GP_SBCYC_DUMP")) GPCK(A.get(B.sbCyc, nSb));
-    GPCK(hipMemsetAsync(B.stats, 0, 16 * sizeof(uint32_t), st));
-    GPCK(hipMemcpyAsync(B.img, imgs.data(), n * sizeof(GpImage), hipMemcpyHostToDevice, st));
+    GPCK(AV1G_HIP_CHECK(hipMemsetAsync(B.stats, 0, 16 * sizeof(uint32_t), st)));
+    GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(B.img, imgs.data(), n * sizeof(GpImage), hipMemcpyHostToDevice, st)));
     if (palOn && cfg_.palette == 1) {
         gp_launch_sc_detect(B.img, imgs.data(), n, bd, dScCnt, dPalAny, st);
         if (ll) {
             uint32_t any = 0;
-            GPCK(hipMemcpyAsync(&any, dPalAny, 4, hipMemcpyDeviceToHost, st));
-            GPCK(hipStreamSynchronize(st));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(&any, dPalAny, 4, hipMemcpyDeviceToHost, st)));
+            GPCK(AV1G_HIP_CHECK(av1g_hip::synchronize(st)));
             if (any) {
                 anySct = true;
                 GPCK(palSlots());
             }
         }
-    } else if (palOn) GPCK(hipMemsetAsync(dPalAny, 1, 4, st));   // --palette on: every frame
-    GPCK(hipMemcpyAsync(B.shImgStart, shStart.data(), shStart.size() * 4, hipMemcpyHostToDevice, st));
-    GPCK(hipMemcpyAsync(B.sbImg, sbImg.data(), nSb * 4, hipMemcpyHostToDevice, st));
+    } else if (palOn) GPCK(AV1G_HIP_CHECK(hipMemsetAsync(dPalAny, 1, 4, st)));   // --palette on: every frame
+    GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(B.shImgStart, shStart.data(), shStart.size() * 4, hipMemcpyHostToDevice, st)));
+    GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(B.sbImg, sbImg.data(), nSb * 4, hipMemcpyHostToDevice, st)));
     // wavefront step lists
     std::vector<std::vector<uint32_t>> steps, steps444;
     // wavefront per tile (tiles are independent for prediction and contexts): step = col + 2 * row
@@ -744,12 +826,6 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     stepSeg.push_back(stepOff.back());
     // persistent wavefront scheduler (opt in with GP_RC_PERSISTENT=1; per-diagonal launches avoid cross-workgroup spin waits)
     static const bool rcPersist = getenv("GP_RC_PERSISTENT") && atoi(getenv("GP_RC_PERSISTENT")) != 0;
-    // On Windows, batch independent images without growing a display-GPU dispatch indefinitely.
-#ifdef _WIN32
-    constexpr uint32_t reconDispatchLimit = 64;
-#else
-    constexpr uint32_t reconDispatchLimit = UINT32_MAX;
-#endif
     uint32_t *dSteps = nullptr, *dStepSeg = nullptr;
     GpReconWaveQ q420{}, q444{};
     uint32_t maxW420 = 0, maxW444 = 0;
@@ -762,7 +838,6 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
             maxStep = std::max(maxStep, steps[s].size());
         }
         uint8_t *bs;
-        if (!rcPersist) maxStep = std::min<size_t>(maxStep, reconDispatchLimit);
         GPCK(A.get(bs, maxStep * gp_recon_scratch_bytes()));
         B.bigScratch = bs;
         if (rcPersist) {
@@ -806,18 +881,18 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
             GPCK(A.get(dSucc0, nSb));
             GPCK(A.get(dSucc1, nSb));
             GPCK(A.get(dCnt, 4));
-            GPCK(hipMemcpyAsync(dReadyQ, readyQ.data(), nSb * 4, hipMemcpyHostToDevice, st));
-            GPCK(hipMemcpyAsync(dDepRem, depRem.data(), nSb * 4, hipMemcpyHostToDevice, st));
-            GPCK(hipMemcpyAsync(dSucc0, succ0.data(), nSb * 4, hipMemcpyHostToDevice, st));
-            GPCK(hipMemcpyAsync(dSucc1, succ1.data(), nSb * 4, hipMemcpyHostToDevice, st));
-            GPCK(hipMemcpyAsync(dCnt, hCnt, sizeof hCnt, hipMemcpyHostToDevice, st));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dReadyQ, readyQ.data(), nSb * 4, hipMemcpyHostToDevice, st)));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dDepRem, depRem.data(), nSb * 4, hipMemcpyHostToDevice, st)));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dSucc0, succ0.data(), nSb * 4, hipMemcpyHostToDevice, st)));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dSucc1, succ1.data(), nSb * 4, hipMemcpyHostToDevice, st)));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dCnt, hCnt, sizeof hCnt, hipMemcpyHostToDevice, st)));
             q420 = GpReconWaveQ{dReadyQ, dDepRem, dSucc0, dSucc1, dCnt, dCnt + 1, tot420};
             q444 = GpReconWaveQ{dReadyQ + tot420, dDepRem, dSucc0, dSucc1, dCnt + 2, dCnt + 3, tot444};
         } else {
             GPCK(A.get(dSteps, stepFlat.size()));
             GPCK(A.get(dStepSeg, stepSeg.size()));
-            GPCK(hipMemcpyAsync(dSteps, stepFlat.data(), stepFlat.size() * 4, hipMemcpyHostToDevice, st));
-            GPCK(hipMemcpyAsync(dStepSeg, stepSeg.data(), stepSeg.size() * 4, hipMemcpyHostToDevice, st));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dSteps, stepFlat.data(), stepFlat.size() * 4, hipMemcpyHostToDevice, st)));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dStepSeg, stepSeg.data(), stepSeg.size() * 4, hipMemcpyHostToDevice, st)));
         }
     }
     // lossless: per-plane 4x4 cost tables and the k_ll_cost segments (3 per image: Y, U, V; empty for monochrome chroma)
@@ -841,8 +916,8 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         uint64_t *dSeg, *dOff;
         GPCK(A.get(dSeg, segStart.size()));
         GPCK(A.get(dOff, costOff.size()));
-        GPCK(hipMemcpyAsync(dSeg, segStart.data(), segStart.size() * 8, hipMemcpyHostToDevice, st));
-        GPCK(hipMemcpyAsync(dOff, costOff.data(), costOff.size() * 8, hipMemcpyHostToDevice, st));
+        GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dSeg, segStart.data(), segStart.size() * 8, hipMemcpyHostToDevice, st)));
+        GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dOff, costOff.data(), costOff.size() * 8, hipMemcpyHostToDevice, st)));
         L.segStart = dSeg;
         L.costOff = (const uint64_t(*)[3])dOff;
         L.nSeg = 3 * n;
@@ -850,7 +925,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         L.lambdaScale = 1.f;
         L.cfl = cfg_.losslessCfl;
     }
-    hipEventRecord(ev_[1], st);
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[1], st)));
     // ---- analysis + DP ----
     if (ll) gp_launch_ll_analysis(B, L, shTotal, cfg_.edgeFilter, P.filterIntra, st, bd);
     else if (anRun) {
@@ -860,8 +935,8 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         static const bool dbgStages = getenv("GP_DEBUG_STAGES") != nullptr;
         if (dbgStages && run.count) {
             uint32_t c[GP_NSHAPES];
-            GPCK(hipMemcpyAsync(c, run.count, sizeof c, hipMemcpyDeviceToHost, st));
-            GPCK(hipStreamSynchronize(st));
+            GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(c, run.count, sizeof c, hipMemcpyDeviceToHost, st)));
+            GPCK(AV1G_HIP_CHECK(av1g_hip::synchronize(st)));
             for (int s = 0; s < GP_NSHAPES; s++)
                 if (run.list[s])
                     fprintf(stderr, "stages: %dx%d listed %u of %u\n", 4 * AV1G_T(Num_4x4_Blocks_Wide)[s],
@@ -872,23 +947,24 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         gp_launch_analysis(B, P, shTotal, st, bd, &live);
         gp_launch_pal_analysis(B, P, shTotal, st, bd);   // palette candidates (batches with screen-content frames)
     }
-    GPCK(hipGetLastError());
-    hipEventRecord(ev_[2], st);
+    GPCK(av1g_hip::last(__FILE__, __LINE__));
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[2], st)));
     gp_launch_dp(B, P, st, bd);
     // longest superblocks first in each step; debug: GP_RC_ORDER=0 keeps the list order (the CTA order changes no output)
     static const bool rcOrder = !getenv("GP_RC_ORDER") || atoi(getenv("GP_RC_ORDER")) != 0;
     if (!ll && !rcPersist && rcOrder) gp_recon_order(B, dSteps, dStepSeg, (int)stepSeg.size() - 1, maxSeg, st);
     if (B.uvShort || B.txShort) GPCK((hipError_t)gp_launch_leafprep(B, P, st, bd));   // shortlists of every leaf (in t.dp)
-    GPCK(hipGetLastError());
-    hipEventRecord(ev_[3], st);
+    GPCK(av1g_hip::last(__FILE__, __LINE__));
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[3], st)));
     // ---- closed loop, SB wavefront ----
     // wavefront on a high-priority stream: when several encoders share the GPU, the latency-bound recon
     // CTAs (critical path) are scheduled before other encoders' analysis CTAs
     if (ll) {   // lossless: decisions + levels of every SB at once (the reconstruction is the source)
         gp_launch_ll_recon(B, L, cfg_.edgeFilter, P.filterIntra, st, bd);
     } else {
-        GPCK(hipEventRecord(evx_[0], st));
-        GPCK(hipStreamWaitEvent(hiSt_, evx_[0], 0));
+        GPCK(AV1G_HIP_CHECK(hipEventRecord(evx_[0], st)));
+        GPCK(AV1G_HIP_CHECK(hipStreamWaitEvent(hiSt_, evx_[0], 0)));
+        reconUnjoined_ = true;
         if (rcPersist) {
             // Carry the dependency and ready queues across bounded dispatches. The
             // end ticket is exclusive, so no dispatch claims work from the next slice.
@@ -904,26 +980,40 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
             }
         } else {
             for (size_t s = 0; s + 1 < stepOff.size(); ++s) {
-                const uint32_t chromaSplit = stepOff[s] + step420[s];
-                for (uint32_t pos = stepOff[s]; pos < stepOff[s + 1];) {
-                    const uint32_t count = std::min(reconDispatchLimit, stepOff[s + 1] - pos);
-                    const uint32_t n420 = pos < chromaSplit ? std::min(count, chromaSplit - pos) : 0;
-                    gp_launch_recon(B, P, dSteps + pos, n420, count - n420, hiSt_, bd);
-                    pos += count;
-                }
+                gp_launch_recon(B, P, dSteps + stepOff[s], step420[s], stepOff[s + 1] - stepOff[s] - step420[s], hiSt_, bd);
             }
         }
-        GPCK(hipEventRecord(evx_[1], hiSt_));
-        GPCK(hipStreamWaitEvent(st, evx_[1], 0));
+        hipError_t drain = hipSuccess;
+        const char *failed = "hipEventRecord";
+        const auto rc = av1gpu::rejoinRecon(
+            [&] { return AV1G_HIP_CHECK(hipEventRecord(evx_[1], hiSt_)); },
+            [&] {
+                failed = "hipStreamWaitEvent";
+                return AV1G_HIP_CHECK(hipStreamWaitEvent(st, evx_[1], 0));
+            },
+            [&] { return AV1G_HIP_CHECK(av1g_hip::synchronize(hiSt_)); },
+            drain, reconUnjoined_);
+        if (rc != hipSuccess) {
+            err = std::string(failed) + " after recon: HIP " + std::to_string((int)rc) +
+                  "; hipStreamSynchronize(recon): HIP " + std::to_string((int)drain);
+            if (reconUnjoined_) err += "; completion unknown, resources quarantined; retain input planes until device teardown";
+            return -1;
+        }
     }
-    GPCK(hipGetLastError());
-    hipEventRecord(ev_[4], st);
+    GPCK(av1g_hip::last(__FILE__, __LINE__));
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[4], st)));
     t.steps = (uint32_t)steps.size();
     t.sbs = nSb;
     // ---- pack ----
-    std::vector<GpSbOut> so(nSb);
+    GPCK(gp_pack_offsets(B, dOrder, dPrefix, dImageStarts, dPo, scanScratch, scanBytes, st));
+    std::vector<GpPackPrefix> starts(n + 1);
     GpPinnedStage &PS = gp_pinned();
-    if (PS.stage(so.data(), B.sbOut, nSb * sizeof(GpSbOut), st)) GPCK(hipErrorOutOfMemory);
+    if (PS.stage(starts.data(), dImageStarts, starts.size() * sizeof(GpPackPrefix), st)) GPCK(hipErrorOutOfMemory);
+    std::vector<GpSbOut> so;
+    if (B.sbCyc) {
+        so.resize(nSb);
+        if (PS.stage(so.data(), B.sbOut, nSb * sizeof(GpSbOut), st)) GPCK(hipErrorOutOfMemory);
+    }
     uint32_t stats[16];
     if (PS.stage(stats, B.stats, sizeof stats, st)) GPCK(hipErrorOutOfMemory);
     if (PS.stage(t.prof, B.prof, sizeof t.prof, st)) GPCK(hipErrorOutOfMemory);
@@ -932,16 +1022,13 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         sbCyc.resize(nSb);
         if (PS.stage(sbCyc.data(), B.sbCyc, nSb * 4, st)) GPCK(hipErrorOutOfMemory);
     }
-    if (PS.flush(st)) {
-        const hipError_t fe = hipGetLastError();
-        GPCK(fe != hipSuccess ? fe : hipErrorUnknown);
-    }
+    GPCK((hipError_t)PS.flush(st));
     // k_dp's safety net (dp_net8, k_dp.cuh) coded blocks without an analysis record (stats[5]; 0 unless dp_complete
     // missed a case): the frames it acted in are those with a superblock of non-finite DP cost.  Only then is it copied.
     if (stats[5]) {
         std::vector<float> sbJ(nSb);
-        GPCK(hipMemcpyAsync(sbJ.data(), B.sbJ, nSb * sizeof(float), hipMemcpyDeviceToHost, st));
-        GPCK(hipStreamSynchronize(st));
+        GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(sbJ.data(), B.sbJ, nSb * sizeof(float), hipMemcpyDeviceToHost, st)));
+        GPCK(AV1G_HIP_CHECK(av1g_hip::synchronize(st)));
         for (int i = 0; i < n; i++)
             for (uint32_t k = 0; k < (uint32_t)(imgs[i].sbCols * imgs[i].sbRows) && !out[i].dpNet; k++)
                 out[i].dpNet = !(sbJ[imgs[i].sbBase + k] < 3.0e38f);   // GP_INF (dev_common.cuh)
@@ -969,33 +1056,28 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         }
         dumpBatch++;
     }
-    std::vector<GpPackOff> po(nSb);
     std::vector<uint32_t> imgBlk0(n + 1), imgTxb0(n + 1), imgPal0(n + 1);
     std::vector<uint64_t> imgCoef0(n + 1), imgMap0(n + 1);
-    uint32_t gBlk = 0, gTxb = 0, gPal = 0, tileCounter = 0;
-    uint64_t gCoef = 0, gMap = 0;
-    for (int i = 0; i < n; i++) {
-        const GpImage &I = imgs[i];
-        imgBlk0[i] = gBlk; imgTxb0[i] = gTxb; imgCoef0[i] = gCoef; imgPal0[i] = gPal; imgMap0[i] = gMap;
-        uint32_t rTxb = 0, rCoef = 0;
-        const av1g_tiles &T = tiles[i];
-        for (uint32_t tr = 0; tr < T.rows; tr++)
-            for (uint32_t tc = 0; tc < T.cols; tc++) {
-                const uint32_t tileIdx = tileCounter++;
-                for (uint32_t r = T.mi_row_starts[tr]; r < T.mi_row_starts[tr + 1]; r += 16)
-                    for (uint32_t c = T.mi_col_starts[tc]; c < T.mi_col_starts[tc + 1]; c += 16) {
-                        const uint32_t sb = I.sbBase + (r >> 4) * I.sbCols + (c >> 4);
-                        GpPackOff &o = po[sb];
-                        o.gBlk = gBlk; o.gTxb = gTxb; o.gCoef = gCoef; o.rTxb = rTxb; o.rCoef = rCoef;
-                        o.img = (uint32_t)i; o.tile = tileIdx;
-                        o.gPal = gPal; o.gMap = gMap; o.rBlk = gBlk - imgBlk0[i]; o.rMap = gMap - imgMap0[i];
-                        gBlk += so[sb].nBlocks; gTxb += so[sb].nTxb; gCoef += so[sb].nCoeffs;
-                        rTxb += so[sb].nTxb; rCoef += so[sb].nCoeffs;
-                        gPal += so[sb].nPal; gMap += so[sb].nMap;
-                    }
-            }
+    for (int i = 0; i <= n; ++i) {
+        imgBlk0[i] = starts[i].blocks; imgTxb0[i] = starts[i].txbs; imgPal0[i] = starts[i].palettes;
+        imgCoef0[i] = starts[i].coeffs; imgMap0[i] = starts[i].maps;
     }
-    imgBlk0[n] = gBlk; imgTxb0[n] = gTxb; imgCoef0[n] = gCoef; imgPal0[n] = gPal; imgMap0[n] = gMap;
+    for (int i = 0; i < n; ++i) {
+        // Every coded superblock contributes at least one leaf. Reject a missing
+        // reconstruction result here, before pack or entropy can consume it.
+        const uint32_t sbCount = imgs[i].sbCols * imgs[i].sbRows;
+        if (starts[i + 1].blocks < starts[i].blocks ||
+            starts[i + 1].blocks - starts[i].blocks < sbCount) {
+            err = "incomplete reconstruction records for image " + std::to_string(i) +
+                  " (" + std::to_string(imgs[i].W) + "x" + std::to_string(imgs[i].H) +
+                  ", expected at least " + std::to_string(sbCount) + " block records)";
+            A.release();
+            return -1;
+        }
+    }
+    const auto &total = starts.back();
+    const uint32_t gBlk = total.blocks, gTxb = total.txbs, gPal = total.palettes;
+    const uint64_t gCoef = total.coeffs, gMap = total.maps;
     // record arrays: one allocation; handed to the caller (dev) or freed at the end
     auto al = [](size_t x) { return (x + 255) & ~(size_t)255; };
     // (k_pack's other auxiliary arrays - block tile, global first tx block, tx block -> block, -> coefficient - had no
@@ -1008,7 +1090,8 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     const size_t szCnt = keepMaps ? al(((size_t)gBlk + gTxb + 1) * 4) : 0;
     const size_t poolBytes = szB + szBT + szAux + szT + szC + szP + szM + szCnt;
     uint8_t *pool = nullptr;
-    GPCK(hipMallocAsync((void **)&pool, poolBytes, st));
+    GPCK(AV1G_HIP_CHECK(av1g_hip::allocate((void **)&pool, poolBytes, st)));
+    RecordGuard poolGuard{pool, st, reconUnjoined_, "record pool"};
     size_t pp = 0;
     auto take = [&](size_t s) { uint8_t *q = pool + pp; pp += s; return q; };
     av1g_block *dB = (av1g_block *)take(szB);
@@ -1021,13 +1104,10 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     av1g_palette *dPal = gPal ? (av1g_palette *)take(szP) : nullptr;
     uint8_t *dMap = gMap ? take(szM) : nullptr;
     uint32_t *dCnt = keepMaps ? (uint32_t *)take(szCnt) : nullptr;
-    GpPackOff *dPo;
-    GPCK(A.get(dPo, nSb));
-    GPCK(hipMemcpyAsync(dPo, po.data(), nSb * sizeof(GpPackOff), hipMemcpyHostToDevice, st));
-    hipEventRecord(ev_[5], st);
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[5], st)));
     gp_launch_pack_counts(B, dPo, dB, dBT, dT, dC, aux, st, dPal, dMap, dCnt, 0 /* fp.reduced_tx_set below */);
-    GPCK(hipGetLastError());
-    hipEventRecord(ev_[8], st);
+    GPCK(av1g_hip::last(__FILE__, __LINE__));
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[8], st)));
     // ---- frame parameters ----
     for (int i = 0; i < n; i++) {
         const GpImage &I = imgs[i];
@@ -1176,9 +1256,9 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         int *dOn, *dCols;
         uint32_t *dBase;
         GPCK(A.get(dOn, n)); GPCK(A.get(dCols, n)); GPCK(A.get(dBase, n));
-        GPCK(hipMemcpyAsync(dOn, cdefOn.data(), n * 4, hipMemcpyHostToDevice, st));
-        GPCK(hipMemcpyAsync(dCols, sbCols.data(), n * 4, hipMemcpyHostToDevice, st));
-        GPCK(hipMemcpyAsync(dBase, sbBase.data(), n * 4, hipMemcpyHostToDevice, st));
+        GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dOn, cdefOn.data(), n * 4, hipMemcpyHostToDevice, st)));
+        GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dCols, sbCols.data(), n * 4, hipMemcpyHostToDevice, st)));
+        GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(dBase, sbBase.data(), n * 4, hipMemcpyHostToDevice, st)));
         gp_launch_set_cdef(dB, gBlk, aux.blockFrame, dBase, dCols, dOn, dSbc, st);
     } else
     for (int i = 0; i < n; i++) {
@@ -1202,7 +1282,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
             for (int p = 0; p < 3; p++) { dl[i][p] = op[p]; dlp[i][p] = os[p]; }
         }
     }
-    hipEventRecord(ev_[6], st);
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[6], st)));
     // ---- download ----
     for (int i = 0; i < n; i++) {
         GpFrameOut &o = out[i];
@@ -1234,11 +1314,13 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
                 GPCK(hipErrorUnknown);
         }
     }
-    hipEventRecord(ev_[7], st);
+    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[7], st)));
     if (gp_pinned().flush(st)) GPCK(hipErrorUnknown);
-    GPCK(hipStreamSynchronize(st));
+    GPCK(AV1G_HIP_CHECK(av1g_hip::synchronize(st)));
     t.deviceBytes = A.bytes + poolBytes + (keepMaps ? mapsAt + ctxTotal * 2 : 0);
-    A.release();
+    // The main stream just drained, including the joined recon stream.
+    // Error exits retain the deferred/quarantined cleanup path.
+    A.release(true);
     if (dev) {
         dev->fp.clear();
         for (int i = 0; i < n; i++) dev->fp.push_back(out[i].fp);
@@ -1247,6 +1329,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         dev->pal0 = imgPal0; dev->map0 = imgMap0;
         dev->palettes = dPal; dev->colorMap = dMap;
         dev->pool = pool;
+        pool = nullptr;
         dev->maps = mapsMem;
         mapsMem = nullptr;   // (now dev's)
         dev->ctx0.clear();
@@ -1261,14 +1344,17 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
             dev->itemCount = nullptr;
         }
     } else {
-        hipFreeAsync(pool, st);
+        // A failed free may report an earlier async error. Never submit it twice.
+        uint8_t *owned = pool;
+        pool = nullptr;
+        GPCK(AV1G_HIP_CHECK(av1g_hip::retire(owned, st)));
     }
     float ms[7], msPack = 0, msPf = 0;
-    for (int k = 0; k < 7; k++) hipEventElapsedTime(&ms[k], ev_[k], ev_[k + 1]);
-    hipEventElapsedTime(&msPack, ev_[5], ev_[8]);
-    hipEventElapsedTime(&msPf, ev_[8], ev_[6]);
+    for (int k = 0; k < 7; k++) GPCK(AV1G_HIP_CHECK(hipEventElapsedTime(&ms[k], ev_[k], ev_[k + 1])));
+    GPCK(AV1G_HIP_CHECK(hipEventElapsedTime(&msPack, ev_[5], ev_[8])));
+    GPCK(AV1G_HIP_CHECK(hipEventElapsedTime(&msPf, ev_[8], ev_[6])));
     t.setup = ms[0]; t.analysis = ms[1]; t.dp = ms[2]; t.recon = ms[3]; t.pack = msPack; t.postfilter = msPf; t.download = ms[6];
-    hipEventElapsedTime(&t.total, ev_[0], ev_[7]);
+    GPCK(AV1G_HIP_CHECK(hipEventElapsedTime(&t.total, ev_[0], ev_[7])));
     t.blocks = stats[0]; t.skipBlocks = stats[1]; t.cflBlocks = stats[2]; t.rangeFixes = stats[3]; t.txSplit = stats[4];
     t.dpRepaired = stats[5];
     return 0;
@@ -1287,7 +1373,7 @@ int gp_frames_to_10bit(std::vector<GpFrameIn> &frames, hipStream_t st, uint8_t *
             for (int p = 0; p < (f.mono ? 1 : 3); p++) total += planeBytes(f, p);
     if (!total) return 0;
     uint8_t *d = nullptr;
-    GPCK(hipMallocAsync((void **)&d, total, st));
+    GPCK(AV1G_HIP_CHECK(av1g_hip::allocate((void **)&d, total, st)));
     size_t at = 0;
     for (GpFrameIn &f : frames) {
         if (f.bitDepth == 10) continue;
@@ -1301,7 +1387,7 @@ int gp_frames_to_10bit(std::vector<GpFrameIn> &frames, hipStream_t st, uint8_t *
         }
         f.bitDepth = 10;
     }
-    GPCK(hipGetLastError());
+    GPCK(av1g_hip::last(__FILE__, __LINE__));
     *buf = d;
     return 0;
 }
@@ -1688,16 +1774,16 @@ int gp_frames_transform(std::vector<GpFrameIn> &frames, const std::vector<GpXfor
     if (pls.empty()) return 0;
     uint8_t *d = nullptr, *scr = nullptr;
     const size_t tabAt = (tmpMax + 255) & ~(size_t)255;
-    hipError_t e = hipMallocAsync((void **)&d, outBytes, st);
-    if (e == hipSuccess) e = hipMallocAsync((void **)&scr, tabAt + host.size(), st);
+    hipError_t e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&d, outBytes, st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&scr, tabAt + host.size(), st));
     if (e != hipSuccess) {
-        hipGetLastError();
-        if (d) hipFreeAsync(d, st);
+        av1g_hip::last(__FILE__, __LINE__);
+        if (d) AV1G_HIP_CHECK(av1g_hip::retire(d, st));
         err = std::string("HIP: ") + hipGetErrorString(e) + " (crop / resize planes)";
         return -1;
     }
-    GPCK(hipMemcpyAsync(scr + tabAt, host.data(), host.size(), hipMemcpyHostToDevice, st));
-    GPCK(hipStreamSynchronize(st));   // ensure pageable host buffer is consumed before return (safe on APUs / XNACK)
+    GPCK(AV1G_HIP_CHECK(hipMemcpyAsync(scr + tabAt, host.data(), host.size(), hipMemcpyHostToDevice, st)));
+    GPCK(AV1G_HIP_CHECK(av1g_hip::synchronize(st)));   // ensure pageable host buffer is consumed before return (safe on APUs / XNACK)
     float *tmp = (float *)scr;
     const uint8_t *tab = scr + tabAt;
     for (const Pl &q : pls) {
@@ -1707,8 +1793,8 @@ int gp_frames_transform(std::vector<GpFrameIn> &frames, const std::vector<GpXfor
                          (const int *)(tab + q.xs), (const float *)(tab + q.xw), q.xt, tmp, d + q.dst, q.aw, q.ow, q.oh, q.aw, q.ah,
                          out10, q.p > 0, q.a ? q.a->dsrc[0] : nullptr, q.a ? q.a->spitch[0] : 0, q.s, st);
     }
-    GPCK(hipGetLastError());
-    GPCK(hipFreeAsync(scr, st));
+    GPCK(av1g_hip::last(__FILE__, __LINE__));
+    GPCK(AV1G_HIP_CHECK(av1g_hip::retire(scr, st)));
     for (const Pl &q : pls) {   // after every launch: the launches read the old frame fields
         GpFrameIn &f = frames[q.fi];
         f.dsrc[q.p] = d + q.dst;
@@ -1754,20 +1840,20 @@ int gp_frames_tone(std::vector<GpFrameIn> &frames, const std::vector<GpXform> &x
         std::vector<int> init(2 * frames.size());
         for (size_t i = 0; i < frames.size(); i++) { init[2 * i] = 0x7f7fffff; init[2 * i + 1] = 0; }
         int *d = nullptr;
-        hipError_t e = hipMallocAsync((void **)&d, init.size() * sizeof(int), st);
-        if (e == hipSuccess) e = hipMemcpyAsync(d, init.data(), init.size() * sizeof(int), hipMemcpyHostToDevice, st);
+        hipError_t e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&d, init.size() * sizeof(int), st));
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(d, init.data(), init.size() * sizeof(int), hipMemcpyHostToDevice, st));
         for (size_t i = 0; e == hipSuccess && i < frames.size(); i++) {
             const GpFrameIn &f = frames[i];
             int cx = 0, cy = 0, cw = f.W, ch = f.H;
             if (f.W <= 0 || (i < xf.size() && !rz_crop(xf[i], f.W, f.H, &cx, &cy, &cw, &ch))) continue;
             gp_launch_tone_range(rgb_view(f, cx, cy, cw, ch), d + 2 * i, st);
         }
-        if (e == hipSuccess) e = hipGetLastError();
-        if (e == hipSuccess) e = hipMemcpyAsync(init.data(), d, init.size() * sizeof(int), hipMemcpyDeviceToHost, st);
-        if (d) hipFreeAsync(d, st);
-        if (e == hipSuccess) e = hipStreamSynchronize(st);
+        if (e == hipSuccess) e = av1g_hip::last(__FILE__, __LINE__);
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(init.data(), d, init.size() * sizeof(int), hipMemcpyDeviceToHost, st));
+        if (d) AV1G_HIP_CHECK(av1g_hip::retire(d, st));
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(av1g_hip::synchronize(st));
         if (e != hipSuccess) {
-            hipGetLastError();
+            av1g_hip::last(__FILE__, __LINE__);
             err = std::string("HIP: ") + hipGetErrorString(e) + " (--auto-level)";
             return -1;
         }
@@ -1790,7 +1876,7 @@ int gp_frames_tone(std::vector<GpFrameIn> &frames, const std::vector<GpXform> &x
     for (size_t i = 0; i < frames.size(); i++)
         if (runs(i) && rgb_view(frames[i]).up) copyBytes += 2 * chromaBytes(frames[i]);
     uint8_t *copy = nullptr;
-    hipError_t e = copyBytes ? hipMallocAsync((void **)&copy, copyBytes, st) : hipSuccess;
+    hipError_t e = copyBytes ? AV1G_HIP_CHECK(av1g_hip::allocate((void **)&copy, copyBytes, st)) : hipSuccess;
     size_t at = 0;
     for (size_t i = 0; e == hipSuccess && i < frames.size(); i++) {
         if (!runs(i)) continue;
@@ -1799,8 +1885,8 @@ int gp_frames_tone(std::vector<GpFrameIn> &frames, const std::vector<GpXform> &x
         void *du = (void *)f.dsrc[1], *dv = (void *)f.dsrc[2];
         if (g.up) {
             const size_t n = chromaBytes(f);
-            e = hipMemcpyAsync(copy + at, f.dsrc[1], n, hipMemcpyDeviceToDevice, st);
-            if (e == hipSuccess) e = hipMemcpyAsync(copy + at + n, f.dsrc[2], n, hipMemcpyDeviceToDevice, st);
+            e = AV1G_HIP_CHECK(hipMemcpyAsync(copy + at, f.dsrc[1], n, hipMemcpyDeviceToDevice, st));
+            if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(copy + at + n, f.dsrc[2], n, hipMemcpyDeviceToDevice, st));
             if (e != hipSuccess) break;
             g.p[1] = copy + at;
             g.p[2] = copy + at + n;
@@ -1808,10 +1894,10 @@ int gp_frames_tone(std::vector<GpFrameIn> &frames, const std::vector<GpXform> &x
         }
         gp_launch_tone(g, f.aw, f.ah, maps[i], du, dv, st);
     }
-    if (e == hipSuccess) e = hipGetLastError();
-    if (copy) hipFreeAsync(copy, st);
+    if (e == hipSuccess) e = av1g_hip::last(__FILE__, __LINE__);
+    if (copy) AV1G_HIP_CHECK(av1g_hip::retire(copy, st));
     if (e != hipSuccess) {
-        hipGetLastError();
+        av1g_hip::last(__FILE__, __LINE__);
         err = std::string("HIP: ") + hipGetErrorString(e) + " (tone)";
         return -1;
     }

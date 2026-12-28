@@ -382,6 +382,19 @@ __device__ __forceinline__ uint32_t col(int j, int W, int ck, int16_t *res) {
 #pragma unroll
     for (int i = 0; i < H; i++) Tv[i] = res[i * W + j];
     uint32_t err = 0;
+    // A DC-only DCT column broadcasts the stage-12 rotation through zero butterflies.
+    // Inputs are int16, so this rotation and the final shift always fit their ranges.
+    if (ck == AV1G_K_DCT) {
+        int ac = 0;
+#pragma unroll
+        for (int i = 1; i < H; i++) ac |= Tv[i];
+        if (!ac) {
+            const int16_t value = (int16_t)rnd2(rnd2(wmul(Tv[0], cos128(32)), 12), 4);
+#pragma unroll
+            for (int i = 0; i < H; i++) res[i * W + j] = value;
+            return 0;
+        }
+    }
     inv_1d<LH>(Tv, ck, 16, err);
 #pragma unroll
     for (int i = 0; i < H; i++) {

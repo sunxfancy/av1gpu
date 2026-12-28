@@ -324,10 +324,10 @@ suite keeps checking it (see [Correctness](#-correctness)).
 ## 🚦 Status
 
 The HIP backend was tested on Windows with a Radeon AI PRO R9700. Four images decoded
-with dav1d and libaom matched the encoder's reconstruction byte for byte. Windows HIP
-defaults to CPU entropy coding because GPU entropy coding can intermittently stall under
-WDDM. Mode search, partitioning, reconstruction and filtering run on the GPU.
-Linux HIP and CUDA default to GPU entropy coding. The production notes below describe CUDA.
+with dav1d and libaom matched the encoder's reconstruction byte for byte.
+HIP and CUDA default to GPU entropy coding. Use `--cpu-entropy` for the CPU writer.
+Windows HIP batch mode uses a [fixed workspace](docs/GPU_BACKENDS.md).
+GPU timeouts have occurred on Windows during testing. The production notes below describe CUDA.
 
 
 av1gpu is a working encoder that runs in production on Bellazon. It is also a young, single-developer

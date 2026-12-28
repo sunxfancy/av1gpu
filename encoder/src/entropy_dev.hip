@@ -1,8 +1,11 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
 // GPU entropy coding of DecisionRecords that are already on the GPU (output of k_pack),
 // through av1core's device entry point av1g_gpu::run_batch_device (stream-ordered, no allocations or
 // syncs inside, byte-identical to the CPU writer).  This file only manages the scratch buffer, the
 // symbol-capacity retry and the download of the packed tile payloads.
 #include "entropy_dev.h"
+#include "hip_lifetime.h"
 #include "pinned.h"
 #include "av1g/gpu_entropy.h"
 
@@ -18,7 +21,7 @@
     do {                                                                                           \
         hipError_t e_ = (x);                                                                      \
         if (e_ != hipSuccess) {                                                                   \
-            hipGetLastError();                                                                    \
+            (void)av1g_hip::last(__FILE__, __LINE__);                                                                    \
             err = std::string("HIP: ") + hipGetErrorString(e_) + " at " #x;                      \
             return -1;                                                                             \
         }                                                                                          \
@@ -72,23 +75,38 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
         static const bool check = getenv("GP_CHECK_TRUSTED") && atoi(getenv("GP_CHECK_TRUSTED")) != 0;
         b.checkTrusted = check;
     }
-    hipEvent_t e0, e1;
-    hipEventCreate(&e0);
-    hipEventCreate(&e1);
+    struct TimingEvents {
+        hipEvent_t start = nullptr, end = nullptr;
+        ~TimingEvents() {
+            for (auto event : {end, start}) {
+                if (!event) continue;
+                const auto rc = AV1G_HIP_CHECK(hipEventDestroy(event));
+                if (rc != hipSuccess) fprintf(stderr, "entropy event cleanup: HIP %d\n", (int)rc);
+            }
+        }
+    } timing;
+    hipEvent_t created = nullptr;
+    ECK(AV1G_HIP_CHECK(hipEventCreate(&created)));
+    timing.start = created;
+    ECK(AV1G_HIP_CHECK(hipEventCreate(&created)));
+    timing.end = created;
     av1g_gpu::DevResult r;
     std::vector<uint8_t> res;
     for (int attempt = 0; attempt < 2; attempt++) {
         const size_t need = av1g_gpu::run_batch_device_scratch_bytes(b);
         if (need > scr.bytes) {
-            if (scr.p) hipFreeAsync(scr.p, st);
+            void *old = scr.p;
             scr.p = nullptr;
             scr.bytes = 0;
-            ECK(hipMallocAsync(&scr.p, need, st));
+            if (old) ECK(AV1G_HIP_CHECK(av1g_hip::retire(old, st)));
+            ECK(av1gpu::acquireHip(scr.p, [&](auto p) {
+                return AV1G_HIP_CHECK(av1g_hip::allocate(p, need, st));
+            }));
             scr.bytes = need;
         }
-        hipEventRecord(e0, st);
+        ECK(AV1G_HIP_CHECK(hipEventRecord(timing.start, st)));
         if (av1g_gpu::run_batch_device(b, st, scr.p, need, r, err)) return -1;
-        hipEventRecord(e1, st);
+        ECK(AV1G_HIP_CHECK(hipEventRecord(timing.end, st)));
         res.resize(r.resultBytes);
         {
             GpPinnedStage &PS = gp_pinned();
@@ -106,9 +124,7 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
         break;
     }
     float ms = 0;
-    hipEventElapsedTime(&ms, e0, e1);
-    hipEventDestroy(e0);
-    hipEventDestroy(e1);
+    ECK(AV1G_HIP_CHECK(hipEventElapsedTime(&ms, timing.start, timing.end)));
     if (gpuMs) *gpuMs = ms;
     const uint64_t *off = (const uint64_t *)(res.data() + sizeof(av1g_gpu::DevStatus));
     std::vector<uint8_t> bytes(off[r.nTiles]);
@@ -123,16 +139,26 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
     return 0;
 }
 
+// An async error can also report an earlier failure. Never retry a free
+// whose submission status is uncertain, even during cancellation.
+static void release_entropy_buffer(void *&p, hipStream_t st, const char *name) {
+    if (!p) return;
+    void *ptr = p;
+    p = nullptr;
+    const auto rc = AV1G_HIP_CHECK(av1g_hip::retire(ptr, st));
+    if (rc != hipSuccess)
+        fprintf(stderr, "entropy cleanup %s: retire HIP %d (%s), stream=%p batch=%s\n",
+                name, (int)rc, hipGetErrorString(rc), (void *)st, av1g_hip::batch.c_str());
+}
+
 void gp_dev_records_free(GpDevRecords &R, hipStream_t st) {
-    if (R.pool) hipFreeAsync(R.pool, st);
-    if (R.maps) hipFreeAsync(R.maps, st);
-    R.pool = R.maps = nullptr;
+    release_entropy_buffer(R.pool, st, "pool");
+    release_entropy_buffer(R.maps, st, "maps");
     R.miSize = R.yMode = R.skip = R.txSize = R.ctxLvl = R.ctxDc = nullptr;
     R.itemCount = nullptr;
 }
 
 void gp_ent_scratch_free(GpEntScratch &s, hipStream_t st) {
-    if (s.p) hipFreeAsync(s.p, st);
-    s.p = nullptr;
+    release_entropy_buffer(s.p, st, "scratch");
     s.bytes = 0;
 }

@@ -12,22 +12,27 @@ cmake --build build-hip --target av1gpu
 ```
 
 Set the architecture for the target GPU. HIP requires ROCm, hipCUB, rocPRIM,
-JPEG, PNG, zlib and WebP development files. rocJPEG is optional. On Windows
+JPEG, PNG, zlib and WebP development files. For optional baseline 4:2:0 JPEG hardware decode on Windows and Linux, set
+`AMF_SDK_ROOT` to the AMD AMF SDK checkout before configuring. Install the AMD AMF
+runtime on Linux. The decoder uses D3D11 on Windows and Vulkan on Linux. Missing
+headers or an unavailable hardware decoder select the software JPEG path. On Windows
 use a Visual Studio x64 developer shell, Ninja and AMD Clang for C, C++ and HIP.
 For a relocated SDK, set `HIP_PLATFORM=amd`, point `ROCM_PATH` and `HIP_PATH`
 at its root, and put its runtime DLLs and the image DLLs on the executable search path.
 The default HIP reconstruction scheduler processes diagonals in dependency order.
-On Windows, one encoder groups images with an 8 MP encode target and a 4 MP ingest
-target. Each reconstruction dispatch handles at most 64 superblocks, including
-when a batch target is overridden.
-Set `GP_RC_PERSISTENT=1` to test the ready queue shared by independent tiles and images.
-Each dispatch claims up to 128 superblocks of one chroma layout. The Windows HIP
-batch limits also apply to this scheduler.
+Batch mode defaults to three encoding workers, a 48 MP encoding target and a
+16 MP input target. HIP and CUDA use GPU entropy coding by default. Select
+`--cpu-entropy` for the CPU writer. Set `GP_RC_PERSISTENT=1` to test the
+optional ready queue shared by independent tiles and images.
 
-On Windows HIP, the default uses AMD GPU analysis, partition decisions,
-reconstruction and filtering, followed by CPU entropy coding. The optional
-`--gpu-entropy` path can stall intermittently under WDDM on the R9700
-with ROCm 7.2.1. Linux HIP and CUDA keep their GPU entropy defaults.
+On Windows, HIP batch mode reserves a fixed 8192 MiB workspace before starting
+workers. The reservation must fit in half the available device memory. Set
+`GP_HIP_WORKSPACE_MIB` to a smaller integer (minimum 128) for smaller workloads
+or devices. If the workspace fills up, the batch fails without growing the
+pool during encoding. Single-image mode does not use this reservation.
+
+GPU timeouts have occurred on the R9700 under WDDM, including in a build
+with device tracing and a fixed workspace. The cause is still under investigation.
 
 ## Windows ROCm 7.2.1
 
@@ -51,6 +56,6 @@ cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DAV1GPU_BACKEND=HIP
 cmake --build build-hip --target av1gpu
 ```
 
-The HIP kernels and rocJPEG integration were adapted from two commits by solomoncyj.
+The initial HIP kernels and rocJPEG integration were adapted from two commits by solomoncyj.
 [69a6d7c](https://github.com/solomoncyj/av1gpu/commit/69a6d7c) ·
 [2a7bc07](https://github.com/solomoncyj/av1gpu/commit/2a7bc07)

@@ -1,3 +1,5 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
 // ImageMagick-style operations on the decoded planes (imageops.h): option parsing, the --trim measurement's launch
 // and the decision taken on it.
 
@@ -271,9 +273,9 @@ int gp_trim_measure(const std::vector<GpTrimFrame> &frames, const GpTrim &t, hip
     GpTrimFrame *df = nullptr;
     GpTrimBox *db = nullptr;
     uint8_t *dc = nullptr;
-    hipError_t e = hipMallocAsync((void **)&df, n * sizeof(GpTrimFrame), st);
-    if (e == hipSuccess) e = hipMallocAsync((void **)&db, n * sizeof(GpTrimBox), st);
-    if (e == hipSuccess && cellBytes) e = hipMallocAsync((void **)&dc, cellBytes, st);
+    hipError_t e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&df, n * sizeof(GpTrimFrame), st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&db, n * sizeof(GpTrimBox), st));
+    if (e == hipSuccess && cellBytes) e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&dc, cellBytes, st));
     if (e == hipSuccess && dc) {
         size_t at = 0;
         for (GpTrimFrame &f : hf) {
@@ -283,8 +285,8 @@ int gp_trim_measure(const std::vector<GpTrimFrame> &frames, const GpTrim &t, hip
             at += 2 * c;
         }
     }
-    if (e == hipSuccess) e = hipMemcpyAsync(df, hf.data(), n * sizeof(GpTrimFrame), hipMemcpyHostToDevice, st);
-    if (e == hipSuccess) e = hipMemcpyAsync(db, hb.data(), n * sizeof(GpTrimBox), hipMemcpyHostToDevice, st);
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(df, hf.data(), n * sizeof(GpTrimFrame), hipMemcpyHostToDevice, st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(db, hb.data(), n * sizeof(GpTrimBox), hipMemcpyHostToDevice, st));
     if (e == hipSuccess) {
         // 6 fuzz^2: ImageMagick's threshold on the summed squared RGB differences (k_imageops.cu)
         const float thr = (float)(6.0 * t.fuzz * t.fuzz);
@@ -300,15 +302,15 @@ int gp_trim_measure(const std::vector<GpTrimFrame> &frames, const GpTrim &t, hip
             gp_launch_trim_measure(df + k0, (int)(k1 - k0), maxH, thr, db + k0, hf[k0].in10, st, specks);
             k0 = k1;
         }
-        e = hipGetLastError();
+        e = av1g_hip::last(__FILE__, __LINE__);
     }
-    if (e == hipSuccess) e = hipMemcpyAsync(hb.data(), db, n * sizeof(GpTrimBox), hipMemcpyDeviceToHost, st);
-    if (df) hipFreeAsync(df, st);
-    if (db) hipFreeAsync(db, st);
-    if (dc) hipFreeAsync(dc, st);
-    if (e == hipSuccess) e = hipStreamSynchronize(st);
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(hb.data(), db, n * sizeof(GpTrimBox), hipMemcpyDeviceToHost, st));
+    if (df) AV1G_HIP_CHECK(av1g_hip::retire(df, st));
+    if (db) AV1G_HIP_CHECK(av1g_hip::retire(db, st));
+    if (dc) AV1G_HIP_CHECK(av1g_hip::retire(dc, st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(av1g_hip::synchronize(st));
     if (e != hipSuccess) {
-        hipGetLastError();
+        av1g_hip::last(__FILE__, __LINE__);
         err = std::string("HIP: ") + hipGetErrorString(e) + " (--trim)";
         return -1;
     }
@@ -363,10 +365,10 @@ int gp_chroma_measure(const std::vector<GpTrimFrame> &frames, hipStream_t st, st
     std::vector<unsigned long long> hHist(n * 256, 0);
     GpTrimFrame *df = nullptr;
     unsigned long long *dHist = nullptr;
-    hipError_t e = hipMallocAsync((void **)&df, n * sizeof(GpTrimFrame), st);
-    if (e == hipSuccess) e = hipMallocAsync((void **)&dHist, histBytes, st);
-    if (e == hipSuccess) e = hipMemcpyAsync(df, hf.data(), n * sizeof(GpTrimFrame), hipMemcpyHostToDevice, st);
-    if (e == hipSuccess) e = hipMemsetAsync(dHist, 0, histBytes, st);
+    hipError_t e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&df, n * sizeof(GpTrimFrame), st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&dHist, histBytes, st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(df, hf.data(), n * sizeof(GpTrimFrame), hipMemcpyHostToDevice, st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemsetAsync(dHist, 0, histBytes, st));
     if (e == hipSuccess) {
         for (size_t k0 = 0; k0 < n;) {
             size_t k1 = k0;
@@ -378,14 +380,14 @@ int gp_chroma_measure(const std::vector<GpTrimFrame> &frames, hipStream_t st, st
             gp_launch_chroma_hist(df + k0, (int)(k1 - k0), maxH, dHist + k0 * 256, hf[k0].in10, st);
             k0 = k1;
         }
-        e = hipGetLastError();
+        e = av1g_hip::last(__FILE__, __LINE__);
     }
-    if (e == hipSuccess) e = hipMemcpyAsync(hHist.data(), dHist, histBytes, hipMemcpyDeviceToHost, st);
-    if (df) hipFreeAsync(df, st);
-    if (dHist) hipFreeAsync(dHist, st);
-    if (e == hipSuccess) e = hipStreamSynchronize(st);
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyAsync(hHist.data(), dHist, histBytes, hipMemcpyDeviceToHost, st));
+    if (df) AV1G_HIP_CHECK(av1g_hip::retire(df, st));
+    if (dHist) AV1G_HIP_CHECK(av1g_hip::retire(dHist, st));
+    if (e == hipSuccess) e = AV1G_HIP_CHECK(av1g_hip::synchronize(st));
     if (e != hipSuccess) {
-        hipGetLastError();
+        av1g_hip::last(__FILE__, __LINE__);
         err = std::string("HIP: ") + hipGetErrorString(e) + " (--identify-chroma)";
         return -1;
     }

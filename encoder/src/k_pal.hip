@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // palette candidates of the open-loop analysis (screen-content frames, GpImage::sct; launched after the analysis kernels
 // only for batches with such frames): one warp per (image, block position) of a palette shape (8x8 .. 64x64, 4x16,
 // 16x4).  The block's luma palettes of 8 .. 2 colours (pal_dev.cuh), the residual against each through the analysis'
@@ -144,8 +145,8 @@ static void launch_pal_group(const GpBatch &B, const GpParams &P, const PalShape
     if (!sh.n) return;
     const uint32_t blocks = (sh.start[sh.n] - 1) / NW + 1;
     const uint32_t grid = std::min(blocks, 2048u);
-    if (bd == 10) k_pal_an<10, NW, Side><<<grid, NW * 32, 0, st>>>(B, P, sh);
-    else k_pal_an<8, NW, Side><<<grid, NW * 32, 0, st>>>(B, P, sh);
+    if (bd == 10) k_pal_an<10, NW, Side><<<grid, NW * 32, 0, st>>>(B, P, sh), AV1G_HIP_LAUNCHED("k_pal_an", st);
+    else k_pal_an<8, NW, Side><<<grid, NW * 32, 0, st>>>(B, P, sh), AV1G_HIP_LAUNCHED("k_pal_an", st);
 }
 
 void gp_launch_pal_analysis(const GpBatch &B, const GpParams &P, const uint32_t *shTotal, hipStream_t st, int bd) {
@@ -165,8 +166,8 @@ void gp_launch_pal_analysis(const GpBatch &B, const GpParams &P, const uint32_t 
     launch_pal_group<32, 2>(B, P, medium, st, bd);
     if (!large.n) return;
     int dev = 0, ws = 32;
-    if (hipGetDevice(&dev) == hipSuccess)
-        (void)hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev);
+    if (AV1G_HIP_CHECK(hipGetDevice(&dev)) == hipSuccess)
+        (void)AV1G_HIP_CHECK(hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev));
     if (ws == 64) launch_pal_group<64, 2>(B, P, large, st, bd);
     else launch_pal_group<64, 1>(B, P, large, st, bd);
 }

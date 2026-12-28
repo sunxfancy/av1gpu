@@ -1,3 +1,4 @@
+#include "../include/av1g/hip_check.h"
 // av1core GPU entropy: GPU symbolization + entropy coding.
 //
 // Symbolization is parallel because every context of the AV1 intra syntax is a
@@ -1293,10 +1294,10 @@ constexpr int kWinMaxThreads = 192;   // 3 wavefronts: 96 on wave32 (RDNA), 192 
 
 static int win_threads() {
     int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess) { hipGetLastError(); dev = 0; }
+    if (AV1G_HIP_CHECK(hipGetDevice(&dev)) != hipSuccess) { av1g_hip::last(__FILE__, __LINE__); dev = 0; }
     int ws = 32;
-    if (hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev) != hipSuccess || ws < 32) {
-        hipGetLastError();
+    if (AV1G_HIP_CHECK(hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev)) != hipSuccess || ws < 32) {
+        av1g_hip::last(__FILE__, __LINE__);
         ws = 32;
     }
     return 3 * ws;
@@ -1505,12 +1506,12 @@ int g_entropy_mode = 3;  // 3 two-warp windowed coder (64-bit od_ec window), 4 s
 static void launch_entropy_m4(bool smem, const uint32_t *syms, const uint64_t *b, const uint64_t *e, const int *q,
                               const uint64_t *cap, av1g_cdfs *scr, uint16_t *pre, uint8_t *out, int *sz, uint32_t n) {
     if (smem && g_entropy_mode == 2)
-        k_entropy_warp<<<n, 32, sizeof(av1g_cdfs)>>>(syms, b, e, q, cap, pre, out, sz, n);
+        k_entropy_warp<<<n, 32, sizeof(av1g_cdfs)>>>(syms, b, e, q, cap, pre, out, sz, n), AV1G_HIP_LAUNCHED("k_entropy_warp", nullptr);
     else if (smem)
         k_entropy_smem<<<(n + AV1G_ENT_TPB - 1) / AV1G_ENT_TPB, AV1G_ENT_TPB, AV1G_ENT_TPB * sizeof(av1g_cdfs)>>>(
-            syms, b, e, q, cap, pre, out, sz, n);
+            syms, b, e, q, cap, pre, out, sz, n), AV1G_HIP_LAUNCHED("k_entropy_smem", nullptr);
     else
-        k_entropy<<<(n + 31) / 32, 32>>>(syms, b, e, q, cap, scr, pre, out, sz, n);
+        k_entropy<<<(n + 31) / 32, 32>>>(syms, b, e, q, cap, scr, pre, out, sz, n), AV1G_HIP_LAUNCHED("k_entropy", nullptr);
 }
 
 bool g_entropy_smem = true;
@@ -1637,8 +1638,8 @@ int build_plan(const DevBatch &b, Plan &P, std::string &err) {
                                                          64ull * P.nPal;   // a token per map entry, colour bits
     P.capBytes = P.symCap / 2 + 256ull * P.nTiles;
     size_t t1 = 0, t2 = 0;
-    hipcub::DeviceScan::ExclusiveSum(nullptr, t1, (const uint32_t *)nullptr, (uint32_t *)nullptr, (int)(P.nItems + 1));
-    hipcub::DeviceScan::ExclusiveSum(nullptr, t2, (const uint64_t *)nullptr, (uint64_t *)nullptr, (int)(P.nTiles + 1));
+    AV1G_HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, t1, (const uint32_t *)nullptr, (uint32_t *)nullptr, (int)(P.nItems + 1)));
+    AV1G_HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, t2, (const uint64_t *)nullptr, (uint64_t *)nullptr, (int)(P.nTiles + 1)));
     P.cubItems = t1;
     P.cubTiles = t2;
     size_t o = 0;
@@ -1706,10 +1707,10 @@ static void ensure_walk_stack() {
     static std::once_flag once;
     std::call_once(once, [] {
         size_t cur = 0;
-        if (hipDeviceGetLimit(&cur, hipLimitStackSize) != hipSuccess) {
-            hipGetLastError();
-        } else if (cur < 4096 && hipDeviceSetLimit(hipLimitStackSize, 4096) != hipSuccess) {
-            hipGetLastError();
+        if (AV1G_HIP_PROBE(hipErrorUnsupportedLimit, hipDeviceGetLimit(&cur, hipLimitStackSize)) != hipSuccess) {
+            av1g_hip::last(__FILE__, __LINE__);
+        } else if (cur < 4096 && AV1G_HIP_PROBE(hipErrorUnsupportedLimit, hipDeviceSetLimit(hipLimitStackSize, 4096)) != hipSuccess) {
+            av1g_hip::last(__FILE__, __LINE__);
         }
     });
 }
@@ -1751,32 +1752,32 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
     const av1g_txb *txb = b.txb + b.frames[0].txbBase;
     const uint32_t nB = P.nB, nT = P.nT, nSb = P.nSb, nTiles = P.nTiles;
     const uint64_t nItems = P.nItems;
-    auto rec = [&](int i) { if (ev) hipEventRecord(ev->e[i], s); };
+    auto rec = [&](int i) { if (ev) AV1G_HIP_CHECK(hipEventRecord(ev->e[i], s)); };
     const int TB = 128;
     auto grid = [](uint64_t n, int tb) { return (unsigned)((n + tb - 1) / tb); };
 
     rec(0);
-    CK(hipMemsetAsync(dSt, 0, sizeof(DevStatus), s));
-    CK(hipMemsetAsync(dSbFirst, 0xFF, 4ull * nSb, s));
+    CK(AV1G_HIP_CHECK(hipMemsetAsync(dSt, 0, sizeof(DevStatus), s)));
+    CK(AV1G_HIP_CHECK(hipMemsetAsync(dSbFirst, 0xFF, 4ull * nSb, s)));
     for (uint32_t i = 0; i < P.nF; i += kFrameChunk) {
         Chunk<FrameG, kFrameChunk> c;
         c.n = std::min<uint32_t>(kFrameChunk, P.nF - i);
         c.first = i;
         std::copy(P.F.begin() + i, P.F.begin() + i + c.n, c.v);
-        k_put<FrameG, kFrameChunk><<<1, 128, 0, s>>>(c, dF);
+        k_put<FrameG, kFrameChunk><<<1, 128, 0, s>>>(c, dF), AV1G_HIP_LAUNCHED("k_put", s);
     }
     for (uint32_t i = 0; i < nTiles; i += kTileChunk) {
         Chunk<TileG, kTileChunk> c;
         c.n = std::min<uint32_t>(kTileChunk, nTiles - i);
         c.first = i;
         std::copy(P.T.begin() + i, P.T.begin() + i + c.n, c.v);
-        k_put<TileG, kTileChunk><<<1, 256, 0, s>>>(c, dT);
+        k_put<TileG, kTileChunk><<<1, 256, 0, s>>>(c, dT), AV1G_HIP_LAUNCHED("k_put", s);
     }
-    k_cdf_defaults<<<4, 1, 0, s>>>(dCdfDef);
-    k_iscan<<<kIscanTables, 256, 0, s>>>(dIscan);
-    k_blocks<<<grid(nB, TB), TB, 0, s>>>(dF, P.nF, dT, blocks, blockTxb, nB, nT, dBFrame, dBTile, dBTxbG, dTxbBlock, dSbFirst, dSt);
-    k_sbs<<<grid(nSb, TB), TB, 0, s>>>(dF, dT, nTiles, nSb, dSbFirst, dSb, dSt);
-    k_tiles<<<nTiles, 32, 0, s>>>(dF, dT, dSb, blocks);
+    k_cdf_defaults<<<4, 1, 0, s>>>(dCdfDef), AV1G_HIP_LAUNCHED("k_cdf_defaults", s);
+    k_iscan<<<kIscanTables, 256, 0, s>>>(dIscan), AV1G_HIP_LAUNCHED("k_iscan", s);
+    k_blocks<<<grid(nB, TB), TB, 0, s>>>(dF, P.nF, dT, blocks, blockTxb, nB, nT, dBFrame, dBTile, dBTxbG, dTxbBlock, dSbFirst, dSt), AV1G_HIP_LAUNCHED("k_blocks", s);
+    k_sbs<<<grid(nSb, TB), TB, 0, s>>>(dF, dT, nTiles, nSb, dSbFirst, dSb, dSt), AV1G_HIP_LAUNCHED("k_sbs", s);
+    k_tiles<<<nTiles, 32, 0, s>>>(dF, dT, dSb, blocks), AV1G_HIP_LAUNCHED("k_tiles", s);
     PalG pg;
     memset(&pg, 0, sizeof pg);
     if (P.anySct) {
@@ -1790,8 +1791,8 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
         uint32_t *dBlockPal = (uint32_t *)(S + P.oBlockPal);
         pg.blockPal = dBlockPal;
         pg.palTok = (uint32_t *)(S + P.oPalTok);
-        CK(hipMemsetAsync(dBlockPal, 0xFF, 4ull * nB, s));
-        k_palblocks<<<grid(P.nPal, TB), TB, 0, s>>>(dF, P.nF, pg.pals, P.nPal, dBlockPal, dSt);
+        CK(AV1G_HIP_CHECK(hipMemsetAsync(dBlockPal, 0xFF, 4ull * nB, s)));
+        k_palblocks<<<grid(P.nPal, TB), TB, 0, s>>>(dF, P.nF, pg.pals, P.nPal, dBlockPal, dSt), AV1G_HIP_LAUNCHED("k_palblocks", s);
     }
     rec(1);
     bool anyLL = false;   // lossless frames in the batch: the LL instantiations (handle lossy frames too)
@@ -1804,64 +1805,64 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
     }
     if (!P.oCount) dCount = nullptr;
     if (derive || P.anySct)   // (screen-content frames: the palette maps too; without derive, only those)
-        k_maps<<<grid(nB, TB), TB, 0, s>>>(blocks, dBFrame, dF, nB, mMiSize, mYMode, mSkip, mTx, pg);
+        k_maps<<<grid(nB, TB), TB, 0, s>>>(blocks, dBFrame, dF, nB, mMiSize, mYMode, mSkip, mTx, pg), AV1G_HIP_LAUNCHED("k_maps", s);
     if (derive) {
-        if (anyLL) k_txctx<true><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dF, txb, dTxbBlock, b.coeffs, nT, dIscan, cL, cD, dEob, dType);
-        else k_txctx<false><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dF, txb, dTxbBlock, b.coeffs, nT, dIscan, cL, cD, dEob, dType);
+        if (anyLL) k_txctx<true><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dF, txb, dTxbBlock, b.coeffs, nT, dIscan, cL, cD, dEob, dType), AV1G_HIP_LAUNCHED("k_txctx", s);
+        else k_txctx<false><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dF, txb, dTxbBlock, b.coeffs, nT, dIscan, cL, cD, dEob, dType), AV1G_HIP_LAUNCHED("k_txctx", s);
     }
     rec(2);
     uint32_t *cnt = counted ? b.itemCount : dCount;   // the item counts that are scanned
-    CK(hipMemsetAsync(cnt + nItems, 0, 4, s));
+    CK(AV1G_HIP_CHECK(hipMemsetAsync(cnt + nItems, 0, 4, s)));
     if (!counted || b.checkTrusted) {
         if (anyLL) k_txsym<true, false><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dBTile, dF, dT, txb, dTxbBlock, b.coeffs, nT, cL, cD,
-                                                   dEob, dType, dCount, nullptr, nullptr, nullptr, 0, 0);
+                                                   dEob, dType, dCount, nullptr, nullptr, nullptr, 0, 0), AV1G_HIP_LAUNCHED("k_txsym", s);
         else k_txsym<false, false><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dBTile, dF, dT, txb, dTxbBlock, b.coeffs, nT, cL, cD,
-                                                   dEob, dType, dCount, nullptr, nullptr, nullptr, 0, 0);
+                                                   dEob, dType, dCount, nullptr, nullptr, nullptr, 0, 0), AV1G_HIP_LAUNCHED("k_txsym", s);
     }
     const uint8_t *sMiSize = trusted ? b.miSize : mMiSize, *sYMode = trusted ? b.yMode : mYMode, *sSkip = trusted ? b.skip : mSkip,
                   *sTx = trusted ? b.txSize : mTx, *sLvl = trusted ? b.ctxLvl : cL, *sDc = trusted ? b.ctxDc : cD;
     if (anyLL) k_sbsym<true><<<grid(nSb, 32), 32, 0, s>>>(dSb, nSb, dF, dT, blocks, dBTxbG, sMiSize, sYMode, sSkip, sTx, cnt, nullptr, nullptr,
-                                          nullptr, 0, dSt, pg);
+                                          nullptr, 0, dSt, pg), AV1G_HIP_LAUNCHED("k_sbsym", s);
     else k_sbsym<false><<<grid(nSb, 32), 32, 0, s>>>(dSb, nSb, dF, dT, blocks, dBTxbG, sMiSize, sYMode, sSkip, sTx, cnt, nullptr, nullptr,
-                                          nullptr, 0, dSt, pg);
+                                          nullptr, 0, dSt, pg), AV1G_HIP_LAUNCHED("k_sbsym", s);
     if (trusted && b.checkTrusted) {
         int dev = 0, sms = 0;
-        if (hipGetDevice(&dev) != hipSuccess) { hipGetLastError(); dev = 0; }
-        hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev);
+        if (AV1G_HIP_CHECK(hipGetDevice(&dev)) != hipSuccess) { av1g_hip::last(__FILE__, __LINE__); dev = 0; }
+        AV1G_HIP_CHECK(hipDeviceGetAttribute(&sms, hipDeviceAttributeMultiprocessorCount, dev));
         MapPtrs dm = {{mMiSize, mYMode, mSkip, mTx}}, tm = {{b.miSize, b.yMode, b.skip, b.txSize}};
         k_check_trusted<<<dim3(std::max(1, sms) * 2, 2 + P.nF), 256, 0, s>>>(dF, nT, txb, dTxbBlock, dEob, dType, dCount,
                                                                             counted ? b.itemCount : nullptr, P.miTotal, dm, tm, cL, cD,
-                                                                            b.ctxLvl, b.ctxDc, dSt);
+                                                                            b.ctxLvl, b.ctxDc, dSt), AV1G_HIP_LAUNCHED("k_check_trusted", s);
     }
     rec(3);
     size_t cubBytes = P.cubItems;
-    CK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, cnt, dOff, (int)(nItems + 1), s));
+    CK(AV1G_HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, cnt, dOff, (int)(nItems + 1), s)));
     rec(4);
     if (anyLL) k_txsym<true, true><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dBTile, dF, dT, txb, dTxbBlock, b.coeffs, nT, sLvl, sDc,
-                                              dEob, dType, cnt, dOff, dSyms, dOff + nItems, P.symCap, trusted);
+                                              dEob, dType, cnt, dOff, dSyms, dOff + nItems, P.symCap, trusted), AV1G_HIP_LAUNCHED("k_txsym", s);
     else k_txsym<false, true><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dBTile, dF, dT, txb, dTxbBlock, b.coeffs, nT, sLvl, sDc,
-                                              dEob, dType, cnt, dOff, dSyms, dOff + nItems, P.symCap, trusted);
+                                              dEob, dType, cnt, dOff, dSyms, dOff + nItems, P.symCap, trusted), AV1G_HIP_LAUNCHED("k_txsym", s);
     if (anyLL) k_sbsym<true><<<grid(nSb, 32), 32, 0, s>>>(dSb, nSb, dF, dT, blocks, dBTxbG, sMiSize, sYMode, sSkip, sTx, cnt, dOff, dSyms,
-                                          dOff + nItems, P.symCap, dSt, pg);
+                                          dOff + nItems, P.symCap, dSt, pg), AV1G_HIP_LAUNCHED("k_sbsym", s);
     else k_sbsym<false><<<grid(nSb, 32), 32, 0, s>>>(dSb, nSb, dF, dT, blocks, dBTxbG, sMiSize, sYMode, sSkip, sTx, cnt, dOff, dSyms,
-                                          dOff + nItems, P.symCap, dSt, pg);
-    if (P.nPal) k_palsym<<<2 * P.nPal, 128, 0, s>>>(dF, P.nF, blocks, pg, dSyms, dOff + nItems, P.symCap);
+                                          dOff + nItems, P.symCap, dSt, pg), AV1G_HIP_LAUNCHED("k_sbsym", s);
+    if (P.nPal) k_palsym<<<2 * P.nPal, 128, 0, s>>>(dF, P.nF, blocks, pg, dSyms, dOff + nItems, P.symCap), AV1G_HIP_LAUNCHED("k_palsym", s);
     rec(5);
     k_tilerange<<<grid(nTiles, 64), 64, 0, s>>>(dT, nTiles, dF, dBTxbG, dOff, nItems, nB, P.symCap, dTb, dTe, dTq, dCapArr,
-                                                dSizes, dSt);
+                                                dSizes, dSt), AV1G_HIP_LAUNCHED("k_tilerange", s);
     cubBytes = P.cubTiles;
-    CK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, dCapArr, dCapOff, (int)(nTiles + 1), s));
+    CK(AV1G_HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, dCapArr, dCapOff, (int)(nTiles + 1), s)));
     const int wt = win_threads();
     if (g_entropy_mode == 4)
-        k_entropy_win<Rc32><<<nTiles, wt, kWinSmem, s>>>(dSyms, dTb, dTe, dTq, dCapOff, dCdfDef, dStaging, dSizes, dSt);
+        k_entropy_win<Rc32><<<nTiles, wt, kWinSmem, s>>>(dSyms, dTb, dTe, dTq, dCapOff, dCdfDef, dStaging, dSizes, dSt), AV1G_HIP_LAUNCHED("k_entropy_win", s);
     else
-        k_entropy_win<Rc64><<<nTiles, wt, kWinSmem, s>>>(dSyms, dTb, dTe, dTq, dCapOff, dCdfDef, dStaging, dSizes, dSt);
+        k_entropy_win<Rc64><<<nTiles, wt, kWinSmem, s>>>(dSyms, dTb, dTe, dTq, dCapOff, dCdfDef, dStaging, dSizes, dSt), AV1G_HIP_LAUNCHED("k_entropy_win", s);
     rec(6);
     cubBytes = P.cubTiles;
-    CK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, dSizes, dTileOff, (int)(nTiles + 1), s));
-    k_pack<<<nTiles, 128, 0, s>>>(dStaging, dCapOff, dSizes, dTileOff, dPacked, nTiles, dSt);
+    CK(AV1G_HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, dSizes, dTileOff, (int)(nTiles + 1), s)));
+    k_pack<<<nTiles, 128, 0, s>>>(dStaging, dCapOff, dSizes, dTileOff, dPacked, nTiles, dSt), AV1G_HIP_LAUNCHED("k_pack", s);
     rec(7);
-    CK(hipGetLastError());
+    CK(av1g_hip::last(__FILE__, __LINE__));
     out = DevResult();
     out.result = dSt;
     out.resultBytes = sizeof(DevStatus) + 8ull * (nTiles + 1);
@@ -1882,8 +1883,8 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
 // ---------------------------------------------------------------------------
 template <class T>
 static int up(T *&d, const T *h, size_t n, size_t &bytes, std::string &err) {
-    CK(hipMalloc(&d, std::max<size_t>(1, n) * sizeof(T)));
-    if (n) CK(hipMemcpy(d, h, n * sizeof(T), hipMemcpyHostToDevice));
+    CK(AV1G_HIP_CHECK(hipMalloc(&d, std::max<size_t>(1, n) * sizeof(T))));
+    if (n) CK(AV1G_HIP_CHECK(hipMemcpy(d, h, n * sizeof(T), hipMemcpyHostToDevice)));
     bytes += n * sizeof(T);
     return 0;
 }
@@ -1944,18 +1945,18 @@ int run_batch(const std::vector<const av1g_decision_record *> &frames, bool keep
         hB = blocks.data(); hBT = blockTxb.data(); hT = txb.data(); hC = coeffs.data(); hP = pals.data(); hM = cmap.data();
     }
     hipEvent_t eu0, eu1, ed0, ed1;
-    hipEventCreate(&eu0); hipEventCreate(&eu1); hipEventCreate(&ed0); hipEventCreate(&ed1);
+    AV1G_HIP_CHECK(hipEventCreate(&eu0)); AV1G_HIP_CHECK(hipEventCreate(&eu1)); AV1G_HIP_CHECK(hipEventCreate(&ed0)); AV1G_HIP_CHECK(hipEventCreate(&ed1));
     DevEvents ev;
-    for (auto &e : ev.e) hipEventCreate(&e);
+    for (auto &e : ev.e) AV1G_HIP_CHECK(hipEventCreate(&e));
     size_t bytes = 0;
-    hipEventRecord(eu0);
+    AV1G_HIP_CHECK(hipEventRecord(eu0));
     av1g_block *dB; uint32_t *dBT; av1g_txb *dT; int16_t *dC;
     av1g_palette *dP;
     uint8_t *dM;
     if (up(dB, hB, nBk, bytes, err) || up(dBT, hBT, nBk, bytes, err) || up(dT, hT, nTx, bytes, err) || up(dC, hC, nCo, bytes, err) ||
         up(dP, hP, nPa, bytes, err) || up(dM, hM, nMa, bytes, err))
         return -1;
-    hipEventRecord(eu1);
+    AV1G_HIP_CHECK(hipEventRecord(eu1));
     DevBatch b;
     b.frames = df.data();
     b.nFrames = nF;
@@ -1967,37 +1968,37 @@ int run_batch(const std::vector<const av1g_decision_record *> &frames, bool keep
     for (int attempt = 0; attempt < 2; attempt++) {
         const size_t need = run_batch_device_scratch_bytes(b);
         if (!need) { std::string e2; Plan P; build_plan(b, P, e2); err = e2; return -1; }
-        CK(hipMalloc(&scratch, need));
+        CK(AV1G_HIP_CHECK(hipMalloc(&scratch, need)));
         if (run_batch_device(b, 0, scratch, need, r, err, &ev)) return -1;
-        CK(hipMemcpy(&st, r.status, sizeof st, hipMemcpyDeviceToHost));
+        CK(AV1G_HIP_CHECK(hipMemcpy(&st, r.status, sizeof st, hipMemcpyDeviceToHost)));
         bytes += need;
         if (!(st.error & AV1G_GPU_ERR_SYMBOLS)) break;
-        hipFree(scratch);
+        AV1G_HIP_CHECK(hipFree(scratch));
         scratch = nullptr;
         bytes -= need;
         b.symbolCapacity = st.symbols;  // exact count, rerun
     }
     if (st.error) { err = "run_batch_device error flags " + std::to_string(st.error); return -1; }
-    hipEventRecord(ed0);
+    AV1G_HIP_CHECK(hipEventRecord(ed0));
     std::vector<uint64_t> toff(r.nTiles + 1);
-    CK(hipMemcpy(toff.data(), r.tileOffset, 8ull * (r.nTiles + 1), hipMemcpyDeviceToHost));
+    CK(AV1G_HIP_CHECK(hipMemcpy(toff.data(), r.tileOffset, 8ull * (r.nTiles + 1), hipMemcpyDeviceToHost)));
     std::vector<uint8_t> hout(toff[r.nTiles]);
-    if (!hout.empty()) CK(hipMemcpy(hout.data(), r.bytes, hout.size(), hipMemcpyDeviceToHost));
+    if (!hout.empty()) CK(AV1G_HIP_CHECK(hipMemcpy(hout.data(), r.bytes, hout.size(), hipMemcpyDeviceToHost)));
     std::vector<uint32_t> hsyms;
     std::vector<uint64_t> sb(r.nTiles), se(r.nTiles);
     if (keepSyms) {
         hsyms.resize(st.symbols);
-        if (st.symbols) CK(hipMemcpy(hsyms.data(), r.syms, 4ull * st.symbols, hipMemcpyDeviceToHost));
-        CK(hipMemcpy(sb.data(), r.symBegin, 8ull * r.nTiles, hipMemcpyDeviceToHost));
-        CK(hipMemcpy(se.data(), r.symEnd, 8ull * r.nTiles, hipMemcpyDeviceToHost));
+        if (st.symbols) CK(AV1G_HIP_CHECK(hipMemcpy(hsyms.data(), r.syms, 4ull * st.symbols, hipMemcpyDeviceToHost)));
+        CK(AV1G_HIP_CHECK(hipMemcpy(sb.data(), r.symBegin, 8ull * r.nTiles, hipMemcpyDeviceToHost)));
+        CK(AV1G_HIP_CHECK(hipMemcpy(se.data(), r.symEnd, 8ull * r.nTiles, hipMemcpyDeviceToHost)));
     }
-    hipEventRecord(ed1);
-    CK(hipEventSynchronize(ed1));
+    AV1G_HIP_CHECK(hipEventRecord(ed1));
+    CK(AV1G_HIP_CHECK(hipEventSynchronize(ed1)));
     float m;
-    hipEventElapsedTime(&m, eu0, eu1); res.msUpload = m;
+    AV1G_HIP_CHECK(hipEventElapsedTime(&m, eu0, eu1)); res.msUpload = m;
     double *dst[7] = {&res.msPrep, &res.msMaps, &res.msCount, &res.msScan, &res.msEmit, &res.msEntropy, &res.msPack};
-    for (int i = 0; i < 7; i++) { hipEventElapsedTime(&m, ev.e[i], ev.e[i + 1]); *dst[i] = m; }
-    hipEventElapsedTime(&m, ed0, ed1); res.msDownload = m;
+    for (int i = 0; i < 7; i++) { AV1G_HIP_CHECK(hipEventElapsedTime(&m, ev.e[i], ev.e[i + 1])); *dst[i] = m; }
+    AV1G_HIP_CHECK(hipEventElapsedTime(&m, ed0, ed1)); res.msDownload = m;
     res.tileBytes.assign(nF, {});
     if (keepSyms) res.tileSyms.assign(nF, {});
     for (uint32_t f = 0; f < nF; f++)
@@ -2015,9 +2016,9 @@ int run_batch(const std::vector<const av1g_decision_record *> &frames, bool keep
         res.nTxb = P.nT;
     }
     res.deviceBytes = bytes;
-    hipFree(dB); hipFree(dBT); hipFree(dT); hipFree(dC); hipFree(dP); hipFree(dM); hipFree(scratch);
-    for (auto &e : ev.e) hipEventDestroy(e);
-    hipEventDestroy(eu0); hipEventDestroy(eu1); hipEventDestroy(ed0); hipEventDestroy(ed1);
+    AV1G_HIP_CHECK(hipFree(dB)); AV1G_HIP_CHECK(hipFree(dBT)); AV1G_HIP_CHECK(hipFree(dT)); AV1G_HIP_CHECK(hipFree(dC)); AV1G_HIP_CHECK(hipFree(dP)); AV1G_HIP_CHECK(hipFree(dM)); AV1G_HIP_CHECK(hipFree(scratch));
+    for (auto &e : ev.e) AV1G_HIP_CHECK(hipEventDestroy(e));
+    AV1G_HIP_CHECK(hipEventDestroy(eu0)); AV1G_HIP_CHECK(hipEventDestroy(eu1)); AV1G_HIP_CHECK(hipEventDestroy(ed0)); AV1G_HIP_CHECK(hipEventDestroy(ed1));
     return 0;
 }
 
@@ -2047,50 +2048,50 @@ int code_streams(const std::vector<const std::vector<uint32_t> *> &streams, cons
         up(dQ, qidx, bytes, err)) return -1;
     const bool win = g_entropy_mode >= 3;
     if (!win) {
-        CK(hipMalloc(&dScr, (size_t)n * sizeof(av1g_cdfs)));
-        CK(hipMalloc(&dPre, cap[n] * 2));
+        CK(AV1G_HIP_CHECK(hipMalloc(&dScr, (size_t)n * sizeof(av1g_cdfs))));
+        CK(AV1G_HIP_CHECK(hipMalloc(&dPre, cap[n] * 2)));
     }
-    CK(hipMalloc(&dDef, 4 * sizeof(av1g_cdfs)));
-    CK(hipMalloc(&dOut, cap[n]));
-    CK(hipMalloc(&dSize, n * sizeof(int)));
-    CK(hipMalloc(&dSz64, n * 8));
-    CK(hipMalloc(&dSt, sizeof(DevStatus)));
-    CK(hipMemset(dSt, 0, sizeof(DevStatus)));
-    k_cdf_defaults<<<4, 1>>>(dDef);
-    CK(hipDeviceSynchronize());
+    CK(AV1G_HIP_CHECK(hipMalloc(&dDef, 4 * sizeof(av1g_cdfs))));
+    CK(AV1G_HIP_CHECK(hipMalloc(&dOut, cap[n])));
+    CK(AV1G_HIP_CHECK(hipMalloc(&dSize, n * sizeof(int))));
+    CK(AV1G_HIP_CHECK(hipMalloc(&dSz64, n * 8)));
+    CK(AV1G_HIP_CHECK(hipMalloc(&dSt, sizeof(DevStatus))));
+    CK(AV1G_HIP_CHECK(hipMemset(dSt, 0, sizeof(DevStatus))));
+    k_cdf_defaults<<<4, 1>>>(dDef), AV1G_HIP_LAUNCHED("k_cdf_defaults", nullptr);
+    CK(AV1G_HIP_CHECK(hipDeviceSynchronize()));
     hipEvent_t e0, e1;
-    hipEventCreate(&e0); hipEventCreate(&e1);
-    hipEventRecord(e0);
+    AV1G_HIP_CHECK(hipEventCreate(&e0)); AV1G_HIP_CHECK(hipEventCreate(&e1));
+    AV1G_HIP_CHECK(hipEventRecord(e0));
     const int wt = win_threads();
-    if (g_entropy_mode == 4) k_entropy_win<Rc32><<<n, wt, kWinSmem>>>(dS, dB, dE, dQ, dCap, dDef, dOut, dSz64, dSt);
-    else if (win) k_entropy_win<Rc64><<<n, wt, kWinSmem>>>(dS, dB, dE, dQ, dCap, dDef, dOut, dSz64, dSt);
+    if (g_entropy_mode == 4) k_entropy_win<Rc32><<<n, wt, kWinSmem>>>(dS, dB, dE, dQ, dCap, dDef, dOut, dSz64, dSt), AV1G_HIP_LAUNCHED("k_entropy_win", nullptr);
+    else if (win) k_entropy_win<Rc64><<<n, wt, kWinSmem>>>(dS, dB, dE, dQ, dCap, dDef, dOut, dSz64, dSt), AV1G_HIP_LAUNCHED("k_entropy_win", nullptr);
     else launch_entropy_m4(g_entropy_smem, dS, dB, dE, dQ, dCap, dScr, dPre, dOut, dSize, n);
-    hipEventRecord(e1);
-    CK(hipEventSynchronize(e1));
-    CK(hipGetLastError());
+    AV1G_HIP_CHECK(hipEventRecord(e1));
+    CK(AV1G_HIP_CHECK(hipEventSynchronize(e1)));
+    CK(av1g_hip::last(__FILE__, __LINE__));
     float f;
-    hipEventElapsedTime(&f, e0, e1);
+    AV1G_HIP_CHECK(hipEventElapsedTime(&f, e0, e1));
     ms = f;
     std::vector<int> sz(n);
     if (win) {
         std::vector<uint64_t> s64(n);
         DevStatus st;
-        CK(hipMemcpy(s64.data(), dSz64, n * 8, hipMemcpyDeviceToHost));
-        CK(hipMemcpy(&st, dSt, sizeof st, hipMemcpyDeviceToHost));
+        CK(AV1G_HIP_CHECK(hipMemcpy(s64.data(), dSz64, n * 8, hipMemcpyDeviceToHost)));
+        CK(AV1G_HIP_CHECK(hipMemcpy(&st, dSt, sizeof st, hipMemcpyDeviceToHost)));
         for (uint32_t i = 0; i < n; i++) sz[i] = (st.error & AV1G_GPU_ERR_OUTPUT) && !s64[i] ? -1 : (int)s64[i];
     } else {
-        CK(hipMemcpy(sz.data(), dSize, n * sizeof(int), hipMemcpyDeviceToHost));
+        CK(AV1G_HIP_CHECK(hipMemcpy(sz.data(), dSize, n * sizeof(int), hipMemcpyDeviceToHost)));
     }
     std::vector<uint8_t> hout(cap[n]);
-    CK(hipMemcpy(hout.data(), dOut, cap[n], hipMemcpyDeviceToHost));
+    CK(AV1G_HIP_CHECK(hipMemcpy(hout.data(), dOut, cap[n], hipMemcpyDeviceToHost)));
     out.assign(n, {});
     for (uint32_t i = 0; i < n; i++) {
         if (sz[i] < 0) { err = "entropy output buffer overflow (stream " + std::to_string(i) + ")"; return -1; }
         out[i].assign(hout.begin() + cap[i], hout.begin() + cap[i] + sz[i]);
     }
-    hipFree(dS); hipFree(dB); hipFree(dE); hipFree(dCap); hipFree(dQ); hipFree(dScr); hipFree(dPre); hipFree(dDef);
-    hipFree(dOut); hipFree(dSize); hipFree(dSz64); hipFree(dSt);
-    hipEventDestroy(e0); hipEventDestroy(e1);
+    AV1G_HIP_CHECK(hipFree(dS)); AV1G_HIP_CHECK(hipFree(dB)); AV1G_HIP_CHECK(hipFree(dE)); AV1G_HIP_CHECK(hipFree(dCap)); AV1G_HIP_CHECK(hipFree(dQ)); AV1G_HIP_CHECK(hipFree(dScr)); AV1G_HIP_CHECK(hipFree(dPre)); AV1G_HIP_CHECK(hipFree(dDef));
+    AV1G_HIP_CHECK(hipFree(dOut)); AV1G_HIP_CHECK(hipFree(dSize)); AV1G_HIP_CHECK(hipFree(dSz64)); AV1G_HIP_CHECK(hipFree(dSt));
+    AV1G_HIP_CHECK(hipEventDestroy(e0)); AV1G_HIP_CHECK(hipEventDestroy(e1));
     return 0;
 }
 

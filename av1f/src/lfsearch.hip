@@ -1,3 +1,5 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
 // lfsearch.cu - GPU deblocking-level + CDEF strength search.  See av1f/lfsearch_gpu.h.
 //
 // Deblocking: candidate levels are applied with av1core's bit-exact GPU deblocker
@@ -428,12 +430,12 @@ void launch_lf_tiles(const Geo &g, const av1g_pf_frame &f, const uint8_t *const 
                      unsigned long long *sse, int grad, hipStream_t s) {
     if (g.bd == 10)   // 10-bit: one plane per CTA for every layout (uint16_t tiles)
         k_lf_tiles_1p<10><<<dim3(g.nsb, g.mono ? 1 : 3), 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                                      src_stride[2], wmap, sse, grad);
+                                                                      src_stride[2], wmap, sse, grad), AV1G_HIP_LAUNCHED("k_lf_tiles_1p", s);
     else if (!g.mono && !g.ssx && !g.ssy)
         k_lf_tiles_1p<8><<<dim3(g.nsb, 3), 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1], src_stride[2], wmap,
-                                                     sse, grad);
+                                                     sse, grad), AV1G_HIP_LAUNCHED("k_lf_tiles_1p", s);
     else
-        k_lf_tiles2<<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1], src_stride[2], wmap, sse, grad);
+        k_lf_tiles2<<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1], src_stride[2], wmap, sse, grad), AV1G_HIP_LAUNCHED("k_lf_tiles2", s);
 }
 
 __global__ void k_cdef_idx_norm(int8_t *idx, int n) {
@@ -897,32 +899,32 @@ void launch_cdef_sse_t10_ss(const Geo &g, const av1g_pf_frame &f, const uint8_t 
                             int nc, const float *wmap, uint32_t *my, uint32_t *muv, hipStream_t s) {
     if (nc == 4 && !wmap)
         k_cdef_sse_t10<2, 2, uint32_t, SS><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                                 src_stride[2], cd, nullptr, my, muv);
+                                                                 src_stride[2], cd, nullptr, my, muv), AV1G_HIP_LAUNCHED("k_cdef_sse_t10", s);
     else if (nc == 4)
         k_cdef_sse_t10<2, 2, float, SS><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                              src_stride[2], cd, wmap, my, muv);
+                                                              src_stride[2], cd, wmap, my, muv), AV1G_HIP_LAUNCHED("k_cdef_sse_t10", s);
     else if (!wmap)
         k_cdef_sse_t10<16, 4, uint32_t, SS><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                                  src_stride[2], cd, nullptr, my, muv);
+                                                                  src_stride[2], cd, nullptr, my, muv), AV1G_HIP_LAUNCHED("k_cdef_sse_t10", s);
     else
         k_cdef_sse_t10<16, 4, float, SS><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                               src_stride[2], cd, wmap, my, muv);
+                                                               src_stride[2], cd, wmap, my, muv), AV1G_HIP_LAUNCHED("k_cdef_sse_t10", s);
 }
 template <int SS>
 void launch_cdef_sse_t_ss(const Geo &g, const av1g_pf_frame &f, const uint8_t *const d_src[3], const int src_stride[3], const CdefCand &cd,
                           int nc, const float *wmap, uint32_t *my, uint32_t *muv, hipStream_t s) {
     if (nc == 4 && !wmap)
         k_cdef_sse_t<2, 2, uint32_t, SS><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                               src_stride[2], cd, nullptr, my, muv);
+                                                               src_stride[2], cd, nullptr, my, muv), AV1G_HIP_LAUNCHED("k_cdef_sse_t", s);
     else if (nc == 4)
         k_cdef_sse_t<2, 2, float, SS><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                            src_stride[2], cd, wmap, my, muv);
+                                                            src_stride[2], cd, wmap, my, muv), AV1G_HIP_LAUNCHED("k_cdef_sse_t", s);
     else if (!wmap)
         k_cdef_sse_t<16, 4, uint32_t, SS><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                                src_stride[2], cd, nullptr, my, muv);
+                                                                src_stride[2], cd, nullptr, my, muv), AV1G_HIP_LAUNCHED("k_cdef_sse_t", s);
     else
         k_cdef_sse_t<16, 4, float, SS><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],
-                                                             src_stride[2], cd, wmap, my, muv);
+                                                             src_stride[2], cd, wmap, my, muv), AV1G_HIP_LAUNCHED("k_cdef_sse_t", s);
 }
 void launch_cdef_sse_t(const Geo &g, const av1g_pf_frame &f, const uint8_t *const d_src[3], const int src_stride[3], const CdefCand &cd,
                        int nc, const float *wmap, uint32_t *my, uint32_t *muv, hipStream_t s) {
@@ -1205,14 +1207,14 @@ __global__ void k_finalize(FinArgs a, const int *lvDev, const int *bits, const i
 struct Timer {
     hipEvent_t e[2];
     hipStream_t s;
-    explicit Timer(hipStream_t st) : s(st) { hipEventCreate(&e[0]); hipEventCreate(&e[1]); hipEventRecord(e[0], s); }
+    explicit Timer(hipStream_t st) : s(st) { AV1G_HIP_CHECK(hipEventCreate(&e[0])); AV1G_HIP_CHECK(hipEventCreate(&e[1])); AV1G_HIP_CHECK(hipEventRecord(e[0], s)); }
     float stop() {
-        hipEventRecord(e[1], s);
-        hipEventSynchronize(e[1]);
+        AV1G_HIP_CHECK(hipEventRecord(e[1], s));
+        AV1G_HIP_CHECK(hipEventSynchronize(e[1]));
         float ms = 0;
-        hipEventElapsedTime(&ms, e[0], e[1]);
-        hipEventDestroy(e[0]);
-        hipEventDestroy(e[1]);
+        AV1G_HIP_CHECK(hipEventElapsedTime(&ms, e[0], e[1]));
+        AV1G_HIP_CHECK(hipEventDestroy(e[0]));
+        AV1G_HIP_CHECK(hipEventDestroy(e[1]));
         return ms;
     }
 };
@@ -1231,8 +1233,8 @@ static int lf_search_copies(const av1g_frame_params *fp, const Geo &g, const av1
                             uint8_t *cand, unsigned long long *out, hipStream_t s, bool compare) {
     const int nplanes = g.mono ? 1 : 3;
     unsigned long long *sse = out;
-    if (compare) CK(hipMalloc(&sse, 64 * 3 * sizeof(unsigned long long)));
-    CK(hipMemsetAsync(sse, 0, 64 * 3 * sizeof(unsigned long long), s));
+    if (compare) CK(AV1G_HIP_CHECK(hipMalloc(&sse, 64 * 3 * sizeof(unsigned long long))));
+    CK(AV1G_HIP_CHECK(hipMemsetAsync(sse, 0, 64 * 3 * sizeof(unsigned long long), s)));
     const size_t cs = g.lbytes + 2 * g.cbytes;
     SseJob job;
     memset(&job, 0, sizeof job);
@@ -1254,8 +1256,8 @@ static int lf_search_copies(const av1g_frame_params *fp, const Geo &g, const av1
             for (int p = 0; p < nplanes; p++) {
                 uint8_t *dst = p == 0 ? c : c + g.lbytes + (p - 1) * g.cbytes;
                 const int w = p ? g.cw : g.lw, h = p ? g.ch : g.lh;
-                CK(hipMemcpy2DAsync(dst, (size_t)w * g.bps, d_recon[p], (size_t)recon_stride[p] * g.bps, (size_t)w * g.bps, h,
-                                     hipMemcpyDeviceToDevice, s));
+                CK(AV1G_HIP_CHECK(hipMemcpy2DAsync(dst, (size_t)w * g.bps, d_recon[p], (size_t)recon_stride[p] * g.bps, (size_t)w * g.bps, h,
+                                     hipMemcpyDeviceToDevice, s)));
                 fk.plane[p] = dst;
                 fk.stride[p] = w;
                 job.a[k * 3 + p] = dst;
@@ -1265,18 +1267,18 @@ static int lf_search_copies(const av1g_frame_params *fp, const Geo &g, const av1
             CK(av1g_gpu_deblock(&fk, s));
         }
         job.ncand = nb;
-        if (g.bd == 10) k_sse<uint16_t><<<dim3(4, 64, nb * 3), 256, 0, s>>>(job, sse, l0);
-        else k_sse<uint8_t><<<dim3(4, 64, nb * 3), 256, 0, s>>>(job, sse, l0);
+        if (g.bd == 10) k_sse<uint16_t><<<dim3(4, 64, nb * 3), 256, 0, s>>>(job, sse, l0), AV1G_HIP_LAUNCHED("k_sse", s);
+        else k_sse<uint8_t><<<dim3(4, 64, nb * 3), 256, 0, s>>>(job, sse, l0), AV1G_HIP_LAUNCHED("k_sse", s);
     }
-    if (!compare) return (int)hipGetLastError();
+    if (!compare) return (int)av1g_hip::last(__FILE__, __LINE__);
     unsigned long long a[192], b[192];
-    CK(hipMemcpyAsync(a, sse, sizeof a, hipMemcpyDeviceToHost, s));
-    CK(hipMemcpyAsync(b, out, sizeof b, hipMemcpyDeviceToHost, s));
-    CK(hipStreamSynchronize(s));
+    CK(AV1G_HIP_CHECK(hipMemcpyAsync(a, sse, sizeof a, hipMemcpyDeviceToHost, s)));
+    CK(AV1G_HIP_CHECK(hipMemcpyAsync(b, out, sizeof b, hipMemcpyDeviceToHost, s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
     int bad = 0;
     for (int i = 0; i < 64 * nplanes; i++) bad += a[(i / nplanes) * 3 + i % nplanes] != b[(i / nplanes) * 3 + i % nplanes];
     fprintf(stderr, "[av1f] deblock search: fused tile kernel vs frame copies: %d of %d SSE entries differ\n", bad, 64 * nplanes);
-    hipFree(sse);
+    AV1G_HIP_CHECK(hipFree(sse));
     return 0;
 }
 
@@ -1305,21 +1307,21 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
     fpc.cdef_damping_minus_3 = (uint8_t)(damping - 3);
     av1g_pf_frame f;
     CK(av1g_gpu_pf_prepare(&fpc, d_blocks, n_blocks, base + L.pf, &f, s));
-    k_cdef_idx_norm<<<(g.nsb + 255) / 256, 256, 0, s>>>(f.cdefIdx, g.nsb);
+    k_cdef_idx_norm<<<(g.nsb + 255) / 256, 256, 0, s>>>(f.cdefIdx, g.nsb), AV1G_HIP_LAUNCHED("k_cdef_idx_norm", s);
     f.sharpness = sharp;
     float *wmap = nullptr;
     if (o->dist == AV1F_DIST_VARW) {
         wmap = (float *)(base + L.wmap);
         double *wsum = (double *)(base + L.wsum);
         const int n8c = g.MiCols / 2, n8r = g.MiRows / 2;
-        CK(hipMemsetAsync(wsum, 0, sizeof(double), s));
+        CK(AV1G_HIP_CHECK(hipMemsetAsync(wsum, 0, sizeof(double), s)));
         if (g.bd == 10)
             k_wmap<<<dim3((n8c + 127) / 128, n8r), 128, 0, s>>>((const uint16_t *)d_src[0], src_stride[0], n8c, n8r,
-                                                               o->dist_c > 0 ? o->dist_c : 58.5f, wmap, wsum);
+                                                               o->dist_c > 0 ? o->dist_c : 58.5f, wmap, wsum), AV1G_HIP_LAUNCHED("k_wmap", s);
         else
             k_wmap<<<dim3((n8c + 127) / 128, n8r), 128, 0, s>>>(d_src[0], src_stride[0], n8c, n8r, o->dist_c > 0 ? o->dist_c : 58.5f,
-                                                               wmap, wsum);
-        k_wnorm<<<(unsigned)(((size_t)n8c * n8r + 255) / 256), 256, 0, s>>>(wmap, (size_t)n8c * n8r, wsum);
+                                                               wmap, wsum), AV1G_HIP_LAUNCHED("k_wmap", s);
+        k_wnorm<<<(unsigned)(((size_t)n8c * n8r + 255) / 256), 256, 0, s>>>(wmap, (size_t)n8c * n8r, wsum), AV1G_HIP_LAUNCHED("k_wnorm", s);
     }
 
     // ---- deblocking
@@ -1329,20 +1331,20 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
         lv[0] = lv[1] = lv[2] = lv[3] = tf.lf_level;
     } else if (o->lf_mode == AV1F_LF_SEARCH) {
         unsigned long long *sse = (unsigned long long *)(base + L.sse);
-        CK(hipMemsetAsync(sse, 0, 64 * 3 * sizeof(unsigned long long), s));
+        CK(AV1G_HIP_CHECK(hipMemsetAsync(sse, 0, 64 * 3 * sizeof(unsigned long long), s)));
         av1g_pf_frame ft = f;
         for (int p = 0; p < nplanes; p++) { ft.plane[p] = d_recon[p]; ft.stride[p] = recon_stride[p]; }
         if (lf_fused(o)) {  // default: one fused kernel, no frame copies (AV1F_LF_COPIES=1: copy-based path)
             launch_lf_tiles(g, ft, d_src, src_stride, wmap, sse, o->dist == AV1F_DIST_GRAD, s);
-            CK(hipGetLastError());
+            CK(av1g_hip::last(__FILE__, __LINE__));
             if (getenv("AV1F_LF_CHECK") && o->dist != AV1F_DIST_GRAD)
                 CK(lf_search_copies(fp, g, f, d_recon, recon_stride, d_src, src_stride, wmap, base + L.cand, sse, s, true));
         } else {
             CK(lf_search_copies(fp, g, f, d_recon, recon_stride, d_src, src_stride, wmap, base + L.cand, sse, s, false));
         }
         unsigned long long hs[64 * 3];
-        CK(hipMemcpyAsync(hs, sse, sizeof hs, hipMemcpyDeviceToHost, s));
-        CK(hipStreamSynchronize(s));
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(hs, sse, sizeof hs, hipMemcpyDeviceToHost, s)));
+        CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
         for (int p = 0; p < nplanes; p++) {
             int b = 0;
             for (int l = 1; l < 64; l++) if (hs[l * 3 + p] < hs[b * 3 + p]) b = l;
@@ -1366,11 +1368,11 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
         // libaom CDEF_ADAPTIVE at qindex <= 32: one all-zero preset (CDEF signalled but inactive)
         res->cdef_bits = 0;
         if (d_sb_cdef_idx) {
-            k_cdef_idx_norm<<<(g.nsb + 255) / 256, 256, 0, s>>>(f.cdefIdx, g.nsb);
-            CK(hipMemcpyAsync(d_sb_cdef_idx, f.cdefIdx, g.nsb, hipMemcpyDeviceToDevice, s));
+            k_cdef_idx_norm<<<(g.nsb + 255) / 256, 256, 0, s>>>(f.cdefIdx, g.nsb), AV1G_HIP_LAUNCHED("k_cdef_idx_norm", s);
+            CK(AV1G_HIP_CHECK(hipMemcpyAsync(d_sb_cdef_idx, f.cdefIdx, g.nsb, hipMemcpyDeviceToDevice, s)));
         }
-        CK(hipStreamSynchronize(s));
-        return (int)hipGetLastError();
+        CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
+        return (int)av1g_hip::last(__FILE__, __LINE__);
     }
     Timer tdir(s);
     f.enableCdef = 1;
@@ -1396,50 +1398,50 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
     }
     const int nc = npri * nsec;
     uint32_t *my = (uint32_t *)(base + L.msey), *muv = (uint32_t *)(base + L.mseuv);
-    if (g.mono) CK(hipMemsetAsync(muv, 0, (size_t)g.nsb * nc * 4, s));
+    if (g.mono) CK(AV1G_HIP_CHECK(hipMemsetAsync(muv, 0, (size_t)g.nsb * nc * 4, s)));
 #define AV1F_LAUNCH_SSE(KERNEL, MY, MUV)                                                                                     \
     do {                                                                                                                     \
         if (nc == 4 && !wmap)                                                                                                \
             KERNEL<2, 2, uint32_t><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],       \
-                                                         src_stride[2], cd, nullptr, MY, MUV);                                \
+                                                         src_stride[2], cd, nullptr, MY, MUV), AV1G_HIP_LAUNCHED("KERNEL", s);                                \
         else if (nc == 4)                                                                                                    \
             KERNEL<2, 2, float><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],          \
-                                                      src_stride[2], cd, wmap, MY, MUV);                                      \
+                                                      src_stride[2], cd, wmap, MY, MUV), AV1G_HIP_LAUNCHED("KERNEL", s);                                      \
         else if (!wmap)                                                                                                      \
             KERNEL<16, 4, uint32_t><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],      \
-                                                          src_stride[2], cd, nullptr, MY, MUV);                               \
+                                                          src_stride[2], cd, nullptr, MY, MUV), AV1G_HIP_LAUNCHED("KERNEL", s);                               \
         else                                                                                                                 \
             KERNEL<16, 4, float><<<g.nsb, 256, 0, s>>>(f, d_src[0], d_src[1], d_src[2], src_stride[0], src_stride[1],         \
-                                                       src_stride[2], cd, wmap, MY, MUV);                                     \
+                                                       src_stride[2], cd, wmap, MY, MUV), AV1G_HIP_LAUNCHED("KERNEL", s);                                     \
     } while (0)
     launch_cdef_sse_t(g, f, d_src, src_stride, cd, nc, wmap, my, muv, s);
     if (getenv("AV1F_CDEF_CHECK") && g.bd == 8) {  // debug: the global-memory kernel must give identical tables (8-bit)
         uint32_t *cy, *cuv;
-        CK(hipMalloc(&cy, (size_t)g.nsb * nc * 4));
-        CK(hipMalloc(&cuv, (size_t)g.nsb * nc * 4));
-        CK(hipMemsetAsync(cuv, 0, (size_t)g.nsb * nc * 4, s));
+        CK(AV1G_HIP_CHECK(hipMalloc(&cy, (size_t)g.nsb * nc * 4)));
+        CK(AV1G_HIP_CHECK(hipMalloc(&cuv, (size_t)g.nsb * nc * 4)));
+        CK(AV1G_HIP_CHECK(hipMemsetAsync(cuv, 0, (size_t)g.nsb * nc * 4, s)));
         AV1F_LAUNCH_SSE(k_cdef_sse, cy, cuv);
         std::vector<uint32_t> a((size_t)g.nsb * nc), b2((size_t)g.nsb * nc), a2((size_t)g.nsb * nc), b3((size_t)g.nsb * nc);
-        CK(hipMemcpyAsync(a.data(), my, a.size() * 4, hipMemcpyDeviceToHost, s));
-        CK(hipMemcpyAsync(b2.data(), cy, a.size() * 4, hipMemcpyDeviceToHost, s));
-        CK(hipMemcpyAsync(a2.data(), muv, a.size() * 4, hipMemcpyDeviceToHost, s));
-        CK(hipMemcpyAsync(b3.data(), cuv, a.size() * 4, hipMemcpyDeviceToHost, s));
-        CK(hipStreamSynchronize(s));
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(a.data(), my, a.size() * 4, hipMemcpyDeviceToHost, s)));
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(b2.data(), cy, a.size() * 4, hipMemcpyDeviceToHost, s)));
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(a2.data(), muv, a.size() * 4, hipMemcpyDeviceToHost, s)));
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(b3.data(), cuv, a.size() * 4, hipMemcpyDeviceToHost, s)));
+        CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
         size_t bad = 0;
         for (size_t i = 0; i < a.size(); i++) bad += (a[i] != b2[i]) + (!g.mono && a2[i] != b3[i]);
         fprintf(stderr, "[av1f] CDEF SSE tile vs global kernel: %zu of %zu entries differ\n", bad, 2 * a.size());
-        hipFree(cy);
-        hipFree(cuv);
+        AV1G_HIP_CHECK(hipFree(cy));
+        AV1G_HIP_CHECK(hipFree(cuv));
     }
 #undef AV1F_LAUNCH_SSE
-    CK(hipGetLastError());
+    CK(av1g_hip::last(__FILE__, __LINE__));
     res->ms_cdef_sse += tsse.stop();
 
     // ---- joint preset search for cdef_bits 0..max, RD choice (libaom av1_cdef_search)
     Timer tsel(s);
     std::vector<int8_t> act(g.nsb);
-    CK(hipMemcpyAsync(act.data(), f.cdefIdx, g.nsb, hipMemcpyDeviceToHost, s));
-    CK(hipStreamSynchronize(s));
+    CK(AV1G_HIP_CHECK(hipMemcpyAsync(act.data(), f.cdefIdx, g.nsb, hipMemcpyDeviceToHost, s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
     int nact = 0;
     for (int8_t a : act) nact += a >= 0;
     unsigned long long *tot = (unsigned long long *)(base + L.tot), *cur = (unsigned long long *)(base + L.cur);
@@ -1452,17 +1454,17 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
     if (K) {
         uint32_t *py = (uint32_t *)(base + L.prune), *puv = py + (size_t)g.nsb * 16;
         int *dsel = (int *)(puv + (size_t)g.nsb * 16);
-        k_prune<<<1, 1024, 0, s>>>(my, nc, g.nsb, K, cur, dsel);
-        k_gather_cols<<<(g.nsb * K + 255) / 256, 256, 0, s>>>(my, nc, g.nsb, dsel, K, py);
+        k_prune<<<1, 1024, 0, s>>>(my, nc, g.nsb, K, cur, dsel), AV1G_HIP_LAUNCHED("k_prune", s);
+        k_gather_cols<<<(g.nsb * K + 255) / 256, 256, 0, s>>>(my, nc, g.nsb, dsel, K, py), AV1G_HIP_LAUNCHED("k_gather_cols", s);
         if (!g.mono) {
-            k_prune<<<1, 1024, 0, s>>>(muv, nc, g.nsb, K, cur, dsel + 16);
-            k_gather_cols<<<(g.nsb * K + 255) / 256, 256, 0, s>>>(muv, nc, g.nsb, dsel + 16, K, puv);
+            k_prune<<<1, 1024, 0, s>>>(muv, nc, g.nsb, K, cur, dsel + 16), AV1G_HIP_LAUNCHED("k_prune", s);
+            k_gather_cols<<<(g.nsb * K + 255) / 256, 256, 0, s>>>(muv, nc, g.nsb, dsel + 16, K, puv), AV1G_HIP_LAUNCHED("k_gather_cols", s);
         } else {
-            CK(hipMemsetAsync(puv, 0, (size_t)g.nsb * K * 4, s));
+            CK(AV1G_HIP_CHECK(hipMemsetAsync(puv, 0, (size_t)g.nsb * K * 4, s)));
         }
         int hs[32];
-        CK(hipMemcpyAsync(hs, dsel, sizeof hs, hipMemcpyDeviceToHost, s));
-        CK(hipStreamSynchronize(s));
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(hs, dsel, sizeof hs, hipMemcpyDeviceToHost, s)));
+        CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
         for (int i = 0; i < 16; i++) { selY[i] = i < K ? hs[i] : 0; selUV[i] = (i < K && !g.mono) ? hs[16 + i] : 0; }
         smy = py; smuv = puv; ncs = K;
         res->n_cand = K;
@@ -1479,18 +1481,18 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
     unsigned long long htot[4];
     const int maxbits = o->cdef_max_bits < 3 ? o->cdef_max_bits : 3;
     auto search_one = [&](int *levp, int k) -> int {
-        k_cur<<<(g.nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, g.nsb, levp, k, g.mono, cur);
-        CK(hipMemsetAsync(tot, 0, pairs * sizeof(unsigned long long), s));
-        k_pairs<<<dim3((pairs + 127) / 128, (g.nsb + SEL_CHUNK - 1) / SEL_CHUNK), 128, 0, s>>>(smy, smuv, ncs, g.nsb, cur, g.mono, tot);
-        k_argmin<<<1, 256, 0, s>>>(tot, ncs, g.mono, levp, k, best);
-        return (int)hipGetLastError();
+        k_cur<<<(g.nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, g.nsb, levp, k, g.mono, cur), AV1G_HIP_LAUNCHED("k_cur", s);
+        CK(AV1G_HIP_CHECK(hipMemsetAsync(tot, 0, pairs * sizeof(unsigned long long), s)));
+        k_pairs<<<dim3((pairs + 127) / 128, (g.nsb + SEL_CHUNK - 1) / SEL_CHUNK), 128, 0, s>>>(smy, smuv, ncs, g.nsb, cur, g.mono, tot), AV1G_HIP_LAUNCHED("k_pairs", s);
+        k_argmin<<<1, 256, 0, s>>>(tot, ncs, g.mono, levp, k, best), AV1G_HIP_LAUNCHED("k_argmin", s);
+        return (int)av1g_hip::last(__FILE__, __LINE__);
     };
     const int lastBits = maxbits < maxsig ? maxbits : maxsig;
     if (pairs <= 256) {
         unsigned long long *dtots = best + 2;
-        k_select_small<<<1, 1024, 0, s>>>(smy, smuv, ncs, g.nsb, g.mono, lastBits, refine, fast_mono, lev, dtots, cur);
-        CK(hipGetLastError());
-        CK(hipMemcpyAsync(htot, dtots, sizeof(unsigned long long) * (lastBits + 1), hipMemcpyDeviceToHost, s));
+        k_select_small<<<1, 1024, 0, s>>>(smy, smuv, ncs, g.nsb, g.mono, lastBits, refine, fast_mono, lev, dtots, cur), AV1G_HIP_LAUNCHED("k_select_small", s);
+        CK(av1g_hip::last(__FILE__, __LINE__));
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(htot, dtots, sizeof(unsigned long long) * (lastBits + 1), hipMemcpyDeviceToHost, s)));
     } else {
         for (int i = 0; i <= lastBits; i++) {
             int *lp = lev + i * 16;
@@ -1498,14 +1500,14 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
             for (int k = 0; k < nb; k++) CK(search_one(lp, k));
             if (!fast_mono)
                 for (int r = 0; r < refine * nb; r++) {
-                    k_shift<<<1, 32, 0, s>>>(lp, nb);
+                    k_shift<<<1, 32, 0, s>>>(lp, nb), AV1G_HIP_LAUNCHED("k_shift", s);
                     CK(search_one(lp, nb - 1));
                 }
-            CK(hipMemcpyAsync(&htot[i], best, sizeof(unsigned long long), hipMemcpyDeviceToHost, s));
+            CK(AV1G_HIP_CHECK(hipMemcpyAsync(&htot[i], best, sizeof(unsigned long long), hipMemcpyDeviceToHost, s)));
         }
     }
-    CK(hipMemcpyAsync(hl, lev, sizeof hl, hipMemcpyDeviceToHost, s));
-    CK(hipStreamSynchronize(s));
+    CK(AV1G_HIP_CHECK(hipMemcpyAsync(hl, lev, sizeof hl, hipMemcpyDeviceToHost, s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
     const double rdmult = (double)tf.rdmult * o->cdef_rd_scale;
     int bestBits = 0;
     double bestRd = 0;
@@ -1522,11 +1524,11 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
     }
     const int nb = 1 << bestBits;
     unsigned long long *dtot = best + 1;
-    CK(hipMemsetAsync(dtot, 0, sizeof(unsigned long long), s));
+    CK(AV1G_HIP_CHECK(hipMemsetAsync(dtot, 0, sizeof(unsigned long long), s)));
     int8_t *outIdx = d_sb_cdef_idx ? d_sb_cdef_idx : f.cdefIdx;
-    k_assign<<<(g.nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, g.nsb, lev + bestBits * 16, nb, g.mono, f.cdefIdx, outIdx, dtot);
-    CK(hipMemcpyAsync(&res->cdef_sse, dtot, sizeof(unsigned long long), hipMemcpyDeviceToHost, s));
-    CK(hipStreamSynchronize(s));
+    k_assign<<<(g.nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, g.nsb, lev + bestBits * 16, nb, g.mono, f.cdefIdx, outIdx, dtot), AV1G_HIP_LAUNCHED("k_assign", s);
+    CK(AV1G_HIP_CHECK(hipMemcpyAsync(&res->cdef_sse, dtot, sizeof(unsigned long long), hipMemcpyDeviceToHost, s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
     res->ms_cdef_select += tsel.stop();
     rdOut = bestRd;
     if (!final) return 0;
@@ -1547,7 +1549,7 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
         res->y_pri[j] = yp; res->y_sec[j] = ys;
         res->uv_pri[j] = up; res->uv_sec[j] = us;
     }
-    return (int)hipGetLastError();
+    return (int)av1g_hip::last(__FILE__, __LINE__);
     };
     if (o->cdef_damping == -2 && o->cdef_mode == AV1F_CDEF_SEARCH) {  // also search the damping (3..6)
         double bestRd = 0;
@@ -1560,7 +1562,7 @@ extern "C" int av1f_lf_search(const av1g_frame_params *fp, const av1g_block *d_b
     } else {
         CK(run_cdef(damping, true));
     }
-    return (int)hipGetLastError();
+    return (int)av1g_hip::last(__FILE__, __LINE__);
 }
 
 // Host convenience wrapper (tests / Python): host blocks + padded host planes in, results out.
@@ -1573,43 +1575,43 @@ extern "C" int av1f_lf_search_host(const av1g_frame_params *fp, const av1g_block
     int8_t *di;
     void *scr;
     const size_t ns = av1f_lf_scratch_size(fp, o);
-    CK(hipMalloc(&db, sizeof(av1g_block) * (n_blocks ? n_blocks : 1)));
-    CK(hipMalloc(&di, g.nsb));
-    CK(hipMalloc(&scr, ns));
-    CK(hipMemcpy(db, blocks, sizeof(av1g_block) * n_blocks, hipMemcpyHostToDevice));
+    CK(AV1G_HIP_CHECK(hipMalloc(&db, sizeof(av1g_block) * (n_blocks ? n_blocks : 1))));
+    CK(AV1G_HIP_CHECK(hipMalloc(&di, g.nsb)));
+    CK(AV1G_HIP_CHECK(hipMalloc(&scr, ns)));
+    CK(AV1G_HIP_CHECK(hipMemcpy(db, blocks, sizeof(av1g_block) * n_blocks, hipMemcpyHostToDevice)));
     int rs[3], ss[3];
     const int B = g.bps;   // 10-bit: uint16_t planes, strides in samples
     for (int p = 0; p < (g.mono ? 1 : 3); p++) {
         const int w = p ? g.cw : g.lw, h = p ? g.ch : g.lh;
-        CK(hipMalloc(&dr[p], (size_t)w * h * B));
-        CK(hipMalloc(&ds[p], (size_t)w * h * B));
-        CK(hipMemcpy2D(dr[p], (size_t)w * B, recon[p], (size_t)recon_stride[p] * B, (size_t)w * B, h, hipMemcpyHostToDevice));
-        CK(hipMemcpy2D(ds[p], (size_t)w * B, src[p], (size_t)src_stride[p] * B, (size_t)w * B, h, hipMemcpyHostToDevice));
+        CK(AV1G_HIP_CHECK(hipMalloc(&dr[p], (size_t)w * h * B)));
+        CK(AV1G_HIP_CHECK(hipMalloc(&ds[p], (size_t)w * h * B)));
+        CK(AV1G_HIP_CHECK(hipMemcpy2D(dr[p], (size_t)w * B, recon[p], (size_t)recon_stride[p] * B, (size_t)w * B, h, hipMemcpyHostToDevice)));
+        CK(AV1G_HIP_CHECK(hipMemcpy2D(ds[p], (size_t)w * B, src[p], (size_t)src_stride[p] * B, (size_t)w * B, h, hipMemcpyHostToDevice)));
         rs[p] = ss[p] = w;
     }
     int rc;
     if (getenv("AV1F_ASYNC")) {  // test hook: route through the asynchronous variant
         av1f_lf_result *dres;
-        CK(hipMalloc(&dres, sizeof *dres));
+        CK(AV1G_HIP_CHECK(hipMalloc(&dres, sizeof *dres)));
         rc = av1f_lf_search_async(fp, db, n_blocks, dr, rs, ds, ss, o, dres, di, scr, 0);
-        hipDeviceSynchronize();
-        hipMemcpy(res, dres, sizeof *res, hipMemcpyDeviceToHost);
-        hipFree(dres);
+        AV1G_HIP_CHECK(hipDeviceSynchronize());
+        AV1G_HIP_CHECK(hipMemcpy(res, dres, sizeof *res, hipMemcpyDeviceToHost));
+        AV1G_HIP_CHECK(hipFree(dres));
     } else {
         rc = av1f_lf_search(fp, db, n_blocks, dr, rs, ds, ss, o, res, di, scr, 0);
     }
-    hipDeviceSynchronize();
-    if (sb_cdef_idx) hipMemcpy(sb_cdef_idx, di, g.nsb, hipMemcpyDeviceToHost);
+    AV1G_HIP_CHECK(hipDeviceSynchronize());
+    if (sb_cdef_idx) AV1G_HIP_CHECK(hipMemcpy(sb_cdef_idx, di, g.nsb, hipMemcpyDeviceToHost));
     for (int p = 0; p < (g.mono ? 1 : 3); p++) {
         const int w = p ? g.cw : g.lw, h = p ? g.ch : g.lh;
-        hipMemcpy2D(recon[p], (size_t)recon_stride[p] * B, dr[p], (size_t)w * B, (size_t)w * B, h, hipMemcpyDeviceToHost);  // deblocked
-        hipFree(dr[p]);
-        hipFree(ds[p]);
+        AV1G_HIP_CHECK(hipMemcpy2D(recon[p], (size_t)recon_stride[p] * B, dr[p], (size_t)w * B, (size_t)w * B, h, hipMemcpyDeviceToHost));  // deblocked
+        AV1G_HIP_CHECK(hipFree(dr[p]));
+        AV1G_HIP_CHECK(hipFree(ds[p]));
     }
-    hipFree(db);
-    hipFree(di);
-    hipFree(scr);
-    return rc ? rc : (int)hipGetLastError();
+    AV1G_HIP_CHECK(hipFree(db));
+    AV1G_HIP_CHECK(hipFree(di));
+    AV1G_HIP_CHECK(hipFree(scr));
+    return rc ? rc : (int)av1g_hip::last(__FILE__, __LINE__);
 }
 
 // Fully asynchronous variant: same decisions as av1f_lf_search (identical results), no host
@@ -1637,21 +1639,21 @@ static int lf_search_async(const av1g_frame_params *fp, const av1g_block *d_bloc
     fpc.cdef_damping_minus_3 = (uint8_t)(damping - 3);
     av1g_pf_frame f;
     CK(av1g_gpu_pf_prepare(&fpc, d_blocks, n_blocks, d_pf ? d_pf : base + L.pf, &f, s));
-    k_cdef_idx_norm<<<(g.nsb + 255) / 256, 256, 0, s>>>(f.cdefIdx, g.nsb);
+    k_cdef_idx_norm<<<(g.nsb + 255) / 256, 256, 0, s>>>(f.cdefIdx, g.nsb), AV1G_HIP_LAUNCHED("k_cdef_idx_norm", s);
     f.sharpness = sharp;
     float *wmap = nullptr;
     if (o->dist == AV1F_DIST_VARW) {
         wmap = (float *)(base + L.wmap);
         double *wsum = (double *)(base + L.wsum);
         const int n8c = g.MiCols / 2, n8r = g.MiRows / 2;
-        CK(hipMemsetAsync(wsum, 0, sizeof(double), s));
+        CK(AV1G_HIP_CHECK(hipMemsetAsync(wsum, 0, sizeof(double), s)));
         if (g.bd == 10)
             k_wmap<<<dim3((n8c + 127) / 128, n8r), 128, 0, s>>>((const uint16_t *)d_src[0], src_stride[0], n8c, n8r,
-                                                               o->dist_c > 0 ? o->dist_c : 58.5f, wmap, wsum);
+                                                               o->dist_c > 0 ? o->dist_c : 58.5f, wmap, wsum), AV1G_HIP_LAUNCHED("k_wmap", s);
         else
             k_wmap<<<dim3((n8c + 127) / 128, n8r), 128, 0, s>>>(d_src[0], src_stride[0], n8c, n8r, o->dist_c > 0 ? o->dist_c : 58.5f,
-                                                               wmap, wsum);
-        k_wnorm<<<(unsigned)(((size_t)n8c * n8r + 255) / 256), 256, 0, s>>>(wmap, (size_t)n8c * n8r, wsum);
+                                                               wmap, wsum), AV1G_HIP_LAUNCHED("k_wmap", s);
+        k_wnorm<<<(unsigned)(((size_t)n8c * n8r + 255) / 256), 256, 0, s>>>(wmap, (size_t)n8c * n8r, wsum), AV1G_HIP_LAUNCHED("k_wnorm", s);
     }
     // ---- deblocking
     FinArgs fa;
@@ -1660,16 +1662,16 @@ static int lf_search_async(const av1g_frame_params *fp, const av1g_block *d_bloc
     for (int p = 0; p < nplanes; p++) { f.plane[p] = d_recon[p]; f.stride[p] = recon_stride[p]; }
     if (o->lf_mode == AV1F_LF_SEARCH) {
         unsigned long long *sse = (unsigned long long *)(base + L.sse);
-        CK(hipMemsetAsync(sse, 0, 64 * 3 * sizeof(unsigned long long), s));
+        CK(AV1G_HIP_CHECK(hipMemsetAsync(sse, 0, 64 * 3 * sizeof(unsigned long long), s)));
         if (lf_fused(o))
             launch_lf_tiles(g, f, d_src, src_stride, wmap, sse, o->dist == AV1F_DIST_GRAD, s);
         else
             CK(lf_search_copies(fp, g, f, d_recon, recon_stride, d_src, src_stride, wmap, base + L.cand, sse, s, false));
-        k_lf_pick<<<1, 32, 0, s>>>(sse, nplanes, lvDev);
+        k_lf_pick<<<1, 32, 0, s>>>(sse, nplanes, lvDev), AV1G_HIP_LAUNCHED("k_lf_pick", s);
         const dim3 blk(32, 4), grid((g.MiCols + 31) / 32, (g.MiRows + 3) / 4, nplanes);
         for (int pass = 0; pass < 2; pass++) {
-            if (g.bd == 10) k_deblock_lv<10><<<grid, blk, 0, s>>>(f, pass, lvDev);
-            else k_deblock_lv<8><<<grid, blk, 0, s>>>(f, pass, lvDev);
+            if (g.bd == 10) k_deblock_lv<10><<<grid, blk, 0, s>>>(f, pass, lvDev), AV1G_HIP_LAUNCHED("k_deblock_lv", s);
+            else k_deblock_lv<8><<<grid, blk, 0, s>>>(f, pass, lvDev), AV1G_HIP_LAUNCHED("k_deblock_lv", s);
         }
         fa.useLvDev = 1;
     } else {
@@ -1683,10 +1685,10 @@ static int lf_search_async(const av1g_frame_params *fp, const av1g_block *d_bloc
     fa.mono = g.mono;
     if (o->cdef_mode == AV1F_CDEF_OFF || (o->cdef_mode == AV1F_CDEF_AOM && tf.cdef_mode == 0)) {
         fa.cdefOff = 1;
-        if (d_sb_cdef_idx) CK(hipMemcpyAsync(d_sb_cdef_idx, f.cdefIdx, g.nsb, hipMemcpyDeviceToDevice, s));
+        if (d_sb_cdef_idx) CK(AV1G_HIP_CHECK(hipMemcpyAsync(d_sb_cdef_idx, f.cdefIdx, g.nsb, hipMemcpyDeviceToDevice, s)));
         if (d_pf && fa.cdefEnable) CK(av1g_gpu_cdef_dir(&f, s));   // CDEF on with zero strengths: the caller applies it
-        k_finalize<<<1, 32, 0, s>>>(fa, lvDev, bitsDev, nullptr, nullptr, d_res);
-        return (int)hipGetLastError();
+        k_finalize<<<1, 32, 0, s>>>(fa, lvDev, bitsDev, nullptr, nullptr, d_res), AV1G_HIP_LAUNCHED("k_finalize", s);
+        return (int)av1g_hip::last(__FILE__, __LINE__);
     }
     f.enableCdef = 1;
     f.cdefDamping = damping;
@@ -1704,10 +1706,10 @@ static int lf_search_async(const av1g_frame_params *fp, const av1g_block *d_bloc
     }
     const int nc = npri * nsec;
     uint32_t *my = (uint32_t *)(base + L.msey), *muv = (uint32_t *)(base + L.mseuv);
-    if (g.mono) CK(hipMemsetAsync(muv, 0, (size_t)g.nsb * nc * 4, s));
+    if (g.mono) CK(AV1G_HIP_CHECK(hipMemsetAsync(muv, 0, (size_t)g.nsb * nc * 4, s)));
     launch_cdef_sse_t(g, f, d_src, src_stride, cd, nc, wmap, my, muv, s);
-    CK(hipMemsetAsync(nactDev, 0, sizeof(int), s));
-    k_count_active<<<(g.nsb + 255) / 256, 256, 0, s>>>(f.cdefIdx, g.nsb, nactDev);
+    CK(AV1G_HIP_CHECK(hipMemsetAsync(nactDev, 0, sizeof(int), s)));
+    k_count_active<<<(g.nsb + 255) / 256, 256, 0, s>>>(f.cdefIdx, g.nsb, nactDev), AV1G_HIP_LAUNCHED("k_count_active", s);
     unsigned long long *tot = (unsigned long long *)(base + L.tot), *cur = (unsigned long long *)(base + L.cur);
     int *lev = (int *)(base + L.lev);
     unsigned long long *best = (unsigned long long *)(base + L.lev + 4 * 2 * 8 * sizeof(int));
@@ -1718,14 +1720,14 @@ static int lf_search_async(const av1g_frame_params *fp, const av1g_block *d_bloc
     if (K) {
         uint32_t *py = (uint32_t *)(base + L.prune), *puv = py + (size_t)g.nsb * 16;
         dsel = (int *)(puv + (size_t)g.nsb * 16);
-        k_prune<<<1, 1024, 0, s>>>(my, nc, g.nsb, K, cur, dsel);
-        k_gather_cols<<<(g.nsb * K + 255) / 256, 256, 0, s>>>(my, nc, g.nsb, dsel, K, py);
+        k_prune<<<1, 1024, 0, s>>>(my, nc, g.nsb, K, cur, dsel), AV1G_HIP_LAUNCHED("k_prune", s);
+        k_gather_cols<<<(g.nsb * K + 255) / 256, 256, 0, s>>>(my, nc, g.nsb, dsel, K, py), AV1G_HIP_LAUNCHED("k_gather_cols", s);
         if (!g.mono) {
-            k_prune<<<1, 1024, 0, s>>>(muv, nc, g.nsb, K, cur, dsel + 16);
-            k_gather_cols<<<(g.nsb * K + 255) / 256, 256, 0, s>>>(muv, nc, g.nsb, dsel + 16, K, puv);
+            k_prune<<<1, 1024, 0, s>>>(muv, nc, g.nsb, K, cur, dsel + 16), AV1G_HIP_LAUNCHED("k_prune", s);
+            k_gather_cols<<<(g.nsb * K + 255) / 256, 256, 0, s>>>(muv, nc, g.nsb, dsel + 16, K, puv), AV1G_HIP_LAUNCHED("k_gather_cols", s);
         } else {
-            CK(hipMemsetAsync(puv, 0, (size_t)g.nsb * K * 4, s));
-            CK(hipMemsetAsync(dsel + 16, 0, 16 * sizeof(int), s));
+            CK(AV1G_HIP_CHECK(hipMemsetAsync(puv, 0, (size_t)g.nsb * K * 4, s)));
+            CK(AV1G_HIP_CHECK(hipMemsetAsync(dsel + 16, 0, 16 * sizeof(int), s)));
         }
         smy = py; smuv = puv; ncs = K;
     }
@@ -1737,37 +1739,37 @@ static int lf_search_async(const av1g_frame_params *fp, const av1g_block *d_bloc
     const int maxbits = o->cdef_max_bits < 3 ? o->cdef_max_bits : 3;
     const int lastBits = maxbits < maxsig ? maxbits : maxsig;
     if (pairs <= 256) {
-        k_select_small<<<1, 1024, 0, s>>>(smy, smuv, ncs, g.nsb, g.mono, lastBits, refine, fast_mono, lev, tots, cur);
+        k_select_small<<<1, 1024, 0, s>>>(smy, smuv, ncs, g.nsb, g.mono, lastBits, refine, fast_mono, lev, tots, cur), AV1G_HIP_LAUNCHED("k_select_small", s);
     } else {
         for (int i = 0; i <= lastBits; i++) {
             int *lp = lev + i * 16;
             const int nb = 1 << i;
             auto one = [&](int k) {
-                k_cur<<<(g.nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, g.nsb, lp, k, g.mono, cur);
-                hipMemsetAsync(tot, 0, pairs * sizeof(unsigned long long), s);
+                k_cur<<<(g.nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, g.nsb, lp, k, g.mono, cur), AV1G_HIP_LAUNCHED("k_cur", s);
+                AV1G_HIP_CHECK(hipMemsetAsync(tot, 0, pairs * sizeof(unsigned long long), s));
                 k_pairs<<<dim3((pairs + 127) / 128, (g.nsb + SEL_CHUNK - 1) / SEL_CHUNK), 128, 0, s>>>(smy, smuv, ncs, g.nsb, cur,
-                                                                                                     g.mono, tot);
-                k_argmin<<<1, 256, 0, s>>>(tot, ncs, g.mono, lp, k, best);
+                                                                                                     g.mono, tot), AV1G_HIP_LAUNCHED("k_pairs", s);
+                k_argmin<<<1, 256, 0, s>>>(tot, ncs, g.mono, lp, k, best), AV1G_HIP_LAUNCHED("k_argmin", s);
             };
             for (int k = 0; k < nb; k++) one(k);
             if (!fast_mono)
                 for (int r = 0; r < refine * nb; r++) {
-                    k_shift<<<1, 32, 0, s>>>(lp, nb);
+                    k_shift<<<1, 32, 0, s>>>(lp, nb), AV1G_HIP_LAUNCHED("k_shift", s);
                     one(nb - 1);
                 }
-            CK(hipMemcpyAsync(&tots[i], best, sizeof(unsigned long long), hipMemcpyDeviceToDevice, s));
+            CK(AV1G_HIP_CHECK(hipMemcpyAsync(&tots[i], best, sizeof(unsigned long long), hipMemcpyDeviceToDevice, s)));
         }
     }
     RdArgs ra = {lastBits, g.mono, tf.rdmult, (double)o->cdef_rd_scale, wmap ? 2048.0 / 16.0 : 2048.0};
-    k_rd_pick<<<1, 32, 0, s>>>(tots, nactDev, ra, bitsDev);
+    k_rd_pick<<<1, 32, 0, s>>>(tots, nactDev, ra, bitsDev), AV1G_HIP_LAUNCHED("k_rd_pick", s);
     int8_t *outIdx = d_sb_cdef_idx ? d_sb_cdef_idx : f.cdefIdx;
-    k_assign_dev<<<(g.nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, g.nsb, lev, bitsDev, g.mono, f.cdefIdx, outIdx);
+    k_assign_dev<<<(g.nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, g.nsb, lev, bitsDev, g.mono, f.cdefIdx, outIdx), AV1G_HIP_LAUNCHED("k_assign_dev", s);
     fa.nsec = nsec;
     fa.cd = cd;
     fa.halve = o->cdef_mode == AV1F_CDEF_AOM && tf.cdef_mode == 1;
     fa.pruned = K > 0;
-    k_finalize<<<1, 32, 0, s>>>(fa, lvDev, bitsDev, lev, dsel, d_res);
-    return (int)hipGetLastError();
+    k_finalize<<<1, 32, 0, s>>>(fa, lvDev, bitsDev, lev, dsel, d_res), AV1G_HIP_LAUNCHED("k_finalize", s);
+    return (int)av1g_hip::last(__FILE__, __LINE__);
 }
 extern "C" int av1f_lf_search_async(const av1g_frame_params *fp, const av1g_block *d_blocks, uint32_t n_blocks,
                                     uint8_t *const d_recon[3], const int recon_stride[3], const uint8_t *const d_src[3],
@@ -1791,28 +1793,28 @@ extern "C" int av1f_cdef_select_tables(const uint32_t *d_my, const uint32_t *d_m
     int *lev, *dsel;
     uint32_t *py, *puv;
     const int K = prune_k > 0 ? (prune_k < 16 ? prune_k : 16) : 0;
-    CK(hipMallocAsync(&cur, (size_t)nsb * 8, s));
-    CK(hipMallocAsync(&tot, 64 * 64 * 8, s));
-    CK(hipMallocAsync(&best, 16 * 8, s));
-    CK(hipMallocAsync(&lev, 4 * 16 * sizeof(int), s));
-    CK(hipMallocAsync(&dsel, 32 * sizeof(int), s));
-    CK(hipMallocAsync(&py, (size_t)nsb * 16 * 4 * 2 + 4, s));
+    CK(AV1G_HIP_CHECK(av1g_hip::allocate(&cur, (size_t)nsb * 8, s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::allocate(&tot, 64 * 64 * 8, s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::allocate(&best, 16 * 8, s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::allocate(&lev, 4 * 16 * sizeof(int), s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::allocate(&dsel, 32 * sizeof(int), s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::allocate(&py, (size_t)nsb * 16 * 4 * 2 + 4, s)));
     puv = py + (size_t)nsb * 16;
     int sel[2][64];
     const uint32_t *smy = d_my, *smuv = d_muv;
     int ncs = nc;
     if (K && K < nc) {
-        k_prune<<<1, 1024, 0, s>>>(d_my, nc, nsb, K, cur, dsel);
-        k_gather_cols<<<(nsb * K + 255) / 256, 256, 0, s>>>(d_my, nc, nsb, dsel, K, py);
+        k_prune<<<1, 1024, 0, s>>>(d_my, nc, nsb, K, cur, dsel), AV1G_HIP_LAUNCHED("k_prune", s);
+        k_gather_cols<<<(nsb * K + 255) / 256, 256, 0, s>>>(d_my, nc, nsb, dsel, K, py), AV1G_HIP_LAUNCHED("k_gather_cols", s);
         if (!mono) {
-            k_prune<<<1, 1024, 0, s>>>(d_muv, nc, nsb, K, cur, dsel + 16);
-            k_gather_cols<<<(nsb * K + 255) / 256, 256, 0, s>>>(d_muv, nc, nsb, dsel + 16, K, puv);
+            k_prune<<<1, 1024, 0, s>>>(d_muv, nc, nsb, K, cur, dsel + 16), AV1G_HIP_LAUNCHED("k_prune", s);
+            k_gather_cols<<<(nsb * K + 255) / 256, 256, 0, s>>>(d_muv, nc, nsb, dsel + 16, K, puv), AV1G_HIP_LAUNCHED("k_gather_cols", s);
         } else {
-            CK(hipMemsetAsync(puv, 0, (size_t)nsb * K * 4, s));
+            CK(AV1G_HIP_CHECK(hipMemsetAsync(puv, 0, (size_t)nsb * K * 4, s)));
         }
         int hs[32];
-        CK(hipMemcpyAsync(hs, dsel, sizeof hs, hipMemcpyDeviceToHost, s));
-        CK(hipStreamSynchronize(s));
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(hs, dsel, sizeof hs, hipMemcpyDeviceToHost, s)));
+        CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
         for (int i = 0; i < 64; i++) { sel[0][i] = i < K ? hs[i] : 0; sel[1][i] = (i < K && !mono) ? hs[16 + i] : 0; }
         smy = py; smuv = puv; ncs = K;
     } else {
@@ -1824,28 +1826,28 @@ extern "C" int av1f_cdef_select_tables(const uint32_t *d_my, const uint32_t *d_m
     unsigned long long htot[4];
     int hl[4][16];
     if (pairs <= 256) {
-        k_select_small<<<1, 1024, 0, s>>>(smy, smuv, ncs, nsb, mono, lastBits, refine, 0, lev, best + 2, cur);
-        CK(hipMemcpyAsync(htot, best + 2, sizeof(unsigned long long) * (lastBits + 1), hipMemcpyDeviceToHost, s));
+        k_select_small<<<1, 1024, 0, s>>>(smy, smuv, ncs, nsb, mono, lastBits, refine, 0, lev, best + 2, cur), AV1G_HIP_LAUNCHED("k_select_small", s);
+        CK(AV1G_HIP_CHECK(hipMemcpyAsync(htot, best + 2, sizeof(unsigned long long) * (lastBits + 1), hipMemcpyDeviceToHost, s)));
     } else {
         for (int i = 0; i <= lastBits; i++) {
             int *lp = lev + i * 16;
             const int nb = 1 << i;
             auto one = [&](int k) {
-                k_cur<<<(nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, nsb, lp, k, mono, cur);
-                hipMemsetAsync(tot, 0, pairs * sizeof(unsigned long long), s);
-                k_pairs<<<dim3((pairs + 127) / 128, (nsb + SEL_CHUNK - 1) / SEL_CHUNK), 128, 0, s>>>(smy, smuv, ncs, nsb, cur, mono, tot);
-                k_argmin<<<1, 256, 0, s>>>(tot, ncs, mono, lp, k, best);
+                k_cur<<<(nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, nsb, lp, k, mono, cur), AV1G_HIP_LAUNCHED("k_cur", s);
+                AV1G_HIP_CHECK(hipMemsetAsync(tot, 0, pairs * sizeof(unsigned long long), s));
+                k_pairs<<<dim3((pairs + 127) / 128, (nsb + SEL_CHUNK - 1) / SEL_CHUNK), 128, 0, s>>>(smy, smuv, ncs, nsb, cur, mono, tot), AV1G_HIP_LAUNCHED("k_pairs", s);
+                k_argmin<<<1, 256, 0, s>>>(tot, ncs, mono, lp, k, best), AV1G_HIP_LAUNCHED("k_argmin", s);
             };
             for (int k = 0; k < nb; k++) one(k);
             for (int r = 0; r < refine * nb; r++) {
-                k_shift<<<1, 32, 0, s>>>(lp, nb);
+                k_shift<<<1, 32, 0, s>>>(lp, nb), AV1G_HIP_LAUNCHED("k_shift", s);
                 one(nb - 1);
             }
-            CK(hipMemcpyAsync(&htot[i], best, sizeof(unsigned long long), hipMemcpyDeviceToHost, s));
+            CK(AV1G_HIP_CHECK(hipMemcpyAsync(&htot[i], best, sizeof(unsigned long long), hipMemcpyDeviceToHost, s)));
         }
     }
-    CK(hipMemcpyAsync(hl, lev, sizeof hl, hipMemcpyDeviceToHost, s));
-    CK(hipStreamSynchronize(s));
+    CK(AV1G_HIP_CHECK(hipMemcpyAsync(hl, lev, sizeof hl, hipMemcpyDeviceToHost, s)));
+    CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
     int bb = 0;
     double brd = 0;
     for (int i = 0; i <= lastBits; i++) {
@@ -1861,11 +1863,11 @@ extern "C" int av1f_cdef_select_tables(const uint32_t *d_my, const uint32_t *d_m
     }
     if (d_sb_idx) {
         unsigned long long *dtot = best + 1;
-        CK(hipMemsetAsync(dtot, 0, 8, s));
-        k_assign<<<(nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, nsb, lev + bb * 16, 1 << bb, mono, d_active, d_sb_idx, dtot);
+        CK(AV1G_HIP_CHECK(hipMemsetAsync(dtot, 0, 8, s)));
+        k_assign<<<(nsb + 255) / 256, 256, 0, s>>>(smy, smuv, ncs, nsb, lev + bb * 16, 1 << bb, mono, d_active, d_sb_idx, dtot), AV1G_HIP_LAUNCHED("k_assign", s);
     }
-    hipFreeAsync(cur, s); hipFreeAsync(tot, s); hipFreeAsync(best, s); hipFreeAsync(lev, s); hipFreeAsync(dsel, s);
-    hipFreeAsync(py, s);
-    CK(hipStreamSynchronize(s));
-    return (int)hipGetLastError();
+    AV1G_HIP_CHECK(av1g_hip::retire(cur, s)); AV1G_HIP_CHECK(av1g_hip::retire(tot, s)); AV1G_HIP_CHECK(av1g_hip::retire(best, s)); AV1G_HIP_CHECK(av1g_hip::retire(lev, s)); AV1G_HIP_CHECK(av1g_hip::retire(dsel, s));
+    AV1G_HIP_CHECK(av1g_hip::retire(py, s));
+    CK(AV1G_HIP_CHECK(av1g_hip::synchronize(s)));
+    return (int)av1g_hip::last(__FILE__, __LINE__);
 }

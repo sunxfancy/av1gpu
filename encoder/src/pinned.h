@@ -12,13 +12,15 @@
 #include <vector>
 
 #if defined(AV1GPU_USE_HIP)
-#define GP_PINNED_HOST_FREE hipHostFree
-#define GP_PINNED_HOST_MALLOC hipHostMalloc
+#include "av1g/hip_check.h"
+#include "av1g/hip_workspace.h"
+#define GP_PINNED_HOST_FREE(...) AV1G_HIP_CHECK(hipHostFree(__VA_ARGS__))
+#define GP_PINNED_HOST_MALLOC(...) AV1G_HIP_CHECK(hipHostMalloc(__VA_ARGS__))
 #define GP_PINNED_HOST_MALLOC_DEFAULT hipHostMallocDefault
-#define GP_PINNED_MEMCPY_ASYNC hipMemcpyAsync
+#define GP_PINNED_MEMCPY_ASYNC(...) AV1G_HIP_CHECK(hipMemcpyAsync(__VA_ARGS__))
 #define GP_PINNED_MEMCPY_DEVICE_TO_HOST hipMemcpyDeviceToHost
-#define GP_PINNED_MEMCPY2DASYNC hipMemcpy2DAsync
-#define GP_PINNED_STREAM_SYNCHRONIZE hipStreamSynchronize
+#define GP_PINNED_MEMCPY2DASYNC(...) AV1G_HIP_CHECK(hipMemcpy2DAsync(__VA_ARGS__))
+#define GP_PINNED_STREAM_SYNCHRONIZE(...) AV1G_HIP_CHECK(av1g_hip::synchronize(__VA_ARGS__))
 #define GP_PINNED_SUCCESS hipSuccess
 #else
 #define GP_PINNED_HOST_FREE cudaFreeHost
@@ -64,6 +66,15 @@ struct GpPinnedStage {
         if (p) e.bufs.push_back(p);
         e.bufs.insert(e.bufs.end(), retired.begin(), retired.end());
     }
+    // Earlier copies may still target p. Drop their caller-owned destinations
+    // and retire the buffer until the existing end-of-run cleanup.
+    int abandon(int error) {
+        items.clear();
+        if (p) retired.push_back(p);
+        p = nullptr;
+        cap = used = 0;
+        return error;
+    }
     // returns non-zero on CUDA error
     int stage(void *dst, const void *src, size_t n, av1g_gpu_stream st) {
         if (!n) return 0;
@@ -78,14 +89,15 @@ struct GpPinnedStage {
             cap = nc;
         }
         used = (used + 255) & ~(size_t)255;
-        if (GP_PINNED_MEMCPY_ASYNC(p + used, src, n, GP_PINNED_MEMCPY_DEVICE_TO_HOST, st) != GP_PINNED_SUCCESS) return 1;
+        const auto err = GP_PINNED_MEMCPY_ASYNC(p + used, src, n, GP_PINNED_MEMCPY_DEVICE_TO_HOST, st);
+        if (err != GP_PINNED_SUCCESS) return abandon((int)err);
         items.push_back({dst, used, n});
         used += n;
         return 0;
     }
     int stage2d(void *dst, size_t dpitch, const void *src, size_t spitch, size_t w, size_t h, av1g_gpu_stream st) {
         // packed rows (dpitch == w) only: one staged block
-        if (dpitch != w) return 1;
+        if (dpitch != w) return abandon(1);
         if (!w || !h) return 0;
         const size_t n = w * h;
         const size_t need = ((used + 255) & ~(size_t)255) + n;
@@ -99,14 +111,16 @@ struct GpPinnedStage {
             cap = nc;
         }
         used = (used + 255) & ~(size_t)255;
-        if (GP_PINNED_MEMCPY2DASYNC(p + used, w, src, spitch, w, h, GP_PINNED_MEMCPY_DEVICE_TO_HOST, st) != GP_PINNED_SUCCESS) return 1;
+        const auto err = GP_PINNED_MEMCPY2DASYNC(p + used, w, src, spitch, w, h, GP_PINNED_MEMCPY_DEVICE_TO_HOST, st);
+        if (err != GP_PINNED_SUCCESS) return abandon((int)err);
         items.push_back({dst, used, n});
         used += n;
         return 0;
     }
     int flush(av1g_gpu_stream st) {
         if (items.empty()) { used = 0; return 0; }
-        if (GP_PINNED_STREAM_SYNCHRONIZE(st) != GP_PINNED_SUCCESS) return 1;
+        const auto err = GP_PINNED_STREAM_SYNCHRONIZE(st);
+        if (err != GP_PINNED_SUCCESS) return abandon((int)err);
         for (const Item &it : items) memcpy(it.dst, p + it.off, it.n);
         items.clear();
         used = 0;

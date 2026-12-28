@@ -1,6 +1,8 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // table init (host), partition DP, pack, launchers.
 #include "kernels.h"
 #include "pack.h"
+#include <hipcub/device/device_scan.hpp>
 #include "dev_common.hiph"
 #include "k_dp.hiph"
 #include "av1g/symstream.h"
@@ -12,6 +14,68 @@
 #include <mutex>
 #include <type_traits>
 #include <vector>
+
+namespace {
+struct AddPackCounts {
+    __host__ __device__ GpPackPrefix operator()(GpPackPrefix a, GpPackPrefix b) const {
+        return {a.blocks + b.blocks, a.txbs + b.txbs, a.palettes + b.palettes,
+                a.coeffs + b.coeffs, a.maps + b.maps};
+    }
+};
+
+__global__ void pack_counts_in_order(const GpSbOut *counts, const GpPackOrder *order,
+                                     GpPackPrefix *prefix, uint32_t nSb) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == nSb) prefix[i] = {};
+    if (i >= nSb) return;
+    const GpSbOut c = counts[order[i].sb];
+    prefix[i] = {c.nBlocks, c.nTxb, c.nPal, c.nCoeffs, c.nMap};
+}
+
+__global__ void scatter_pack_offsets(GpBatch batch, const GpPackOrder *order, const GpPackPrefix *prefix,
+                                     GpPackPrefix *imageStarts, GpPackOff *offsets) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == batch.nSb) imageStarts[batch.nimg] = prefix[i];
+    if (i >= batch.nSb) return;
+    const GpPackOrder key = order[i];
+    const uint32_t img = batch.sbImg[key.sb];
+    const uint32_t first = batch.img[img].sbBase;
+    const GpPackPrefix base = prefix[first], cur = prefix[i];
+    if (i == first) imageStarts[img] = base;
+    GpPackOff o{};
+    o.gBlk = cur.blocks; o.gTxb = cur.txbs; o.gCoef = cur.coeffs;
+    o.gPal = cur.palettes; o.gMap = cur.maps;
+    o.rBlk = cur.blocks - base.blocks; o.rTxb = cur.txbs - base.txbs;
+    o.rCoef = static_cast<uint32_t>(cur.coeffs - base.coeffs);
+    o.rMap = cur.maps - base.maps;
+    o.img = img; o.tile = key.tile;
+    offsets[key.sb] = o;
+}
+
+hipError_t scan_pack_counts(void *scratch, size_t &bytes, GpPackPrefix *prefix, uint32_t nSb, hipStream_t st) {
+    return hipcub::DeviceScan::ExclusiveScan(scratch, bytes, prefix, prefix, AddPackCounts{},
+                                              GpPackPrefix{}, nSb + 1, st);
+}
+}
+
+hipError_t gp_pack_scan_storage(size_t &bytes, uint32_t nSb, hipStream_t st) {
+    return scan_pack_counts(nullptr, bytes, nullptr, nSb, st);
+}
+
+hipError_t gp_pack_offsets(const GpBatch &batch, const GpPackOrder *order, GpPackPrefix *prefix,
+                           GpPackPrefix *imageStarts, GpPackOff *offsets, void *scratch,
+                           size_t scratchBytes, hipStream_t st) {
+    const uint32_t grid = batch.nSb / 256 + 1;
+    pack_counts_in_order<<<grid, 256, 0, st>>>(batch.sbOut, order, prefix, batch.nSb);
+    AV1G_HIP_LAUNCHED("pack_counts_in_order", st);
+    auto err = hipGetLastError();
+    if (err != hipSuccess) return err;
+    err = scan_pack_counts(scratch, scratchBytes, prefix, batch.nSb, st);
+    if (err != hipSuccess) return err;
+    scatter_pack_offsets<<<grid, 256, 0, st>>>(batch, order, prefix, imageStarts, offsets);
+    AV1G_HIP_LAUNCHED("scatter_pack_offsets", st);
+    return hipGetLastError();
+}
 
 GP_DEFINE_TABLE_UPLOAD(gp_upload_tables_misc)
 int gp_upload_tables_an_a(const GpHostTables *);
@@ -116,7 +180,7 @@ __global__ void k_set_cdef(av1g_block *blocks, uint32_t nB, const uint32_t *bloc
 }
 void gp_launch_set_cdef(av1g_block *blocks, uint32_t nB, const uint32_t *blockFrame, const uint32_t *frameSbBase,
                         const int *frameSbCols, const int *cdefOn, const int8_t *sbCdef, hipStream_t st) {
-    if (nB) k_set_cdef<<<(nB + 255) / 256, 256, 0, st>>>(blocks, nB, blockFrame, frameSbBase, frameSbCols, cdefOn, sbCdef);
+    if (nB) k_set_cdef<<<(nB + 255) / 256, 256, 0, st>>>(blocks, nB, blockFrame, frameSbBase, frameSbCols, cdefOn, sbCdef), AV1G_HIP_LAUNCHED("k_set_cdef", st);
 }
 
 // tune=iq SSIM rdmult factors per 16x16 (libaom av1_set_mb_ssim_rdmult_scaling): log of the factor;
@@ -208,8 +272,8 @@ __global__ void k_var16(const Px *y, int pitch, int MiCols, int MiRows, int cols
 }
 void gp_launch_var16(const uint8_t *y, int pitch, int MiCols, int MiRows, float *out, hipStream_t st, int bd) {
     const int cols16 = (MiCols + 3) / 4, rows16 = (MiRows + 3) / 4, n = cols16 * rows16;
-    if (bd == 10) k_var16<<<(n + 127) / 128, 128, 0, st>>>((const uint16_t *)y, pitch, MiCols, MiRows, cols16, rows16, out);
-    else k_var16<<<(n + 127) / 128, 128, 0, st>>>(y, pitch, MiCols, MiRows, cols16, rows16, out);
+    if (bd == 10) k_var16<<<(n + 127) / 128, 128, 0, st>>>((const uint16_t *)y, pitch, MiCols, MiRows, cols16, rows16, out), AV1G_HIP_LAUNCHED("k_var16", st);
+    else k_var16<<<(n + 127) / 128, 128, 0, st>>>(y, pitch, MiCols, MiRows, cols16, rows16, out), AV1G_HIP_LAUNCHED("k_var16", st);
 }
 // screen-content detection: libaom 3.13's estimate_screen_content_antialiasing_aware (av1/encoder/encoder.c, the full
 // scan without the fast checkerboard) on the 16x16 luma blocks that fit the picture, one warp per block.  Samples are
@@ -333,18 +397,18 @@ __global__ void k_sc_decide(const unsigned long long *cnt, GpImage *img, int n, 
 }
 void gp_launch_sc_detect(GpImage *dImg, const GpImage *hImg, int n, int bd, unsigned long long *cnt, uint32_t *any, hipStream_t st) {
     const uint32_t total = hImg[n - 1].scBlk0 + (uint32_t)((hImg[n - 1].W / 16) * (hImg[n - 1].H / 16));
-    hipMemsetAsync(cnt, 0, (size_t)SC_NC * n * 8, st);
-    hipMemsetAsync(any, 0, 4, st);
+    AV1G_HIP_CHECK(hipMemsetAsync(cnt, 0, (size_t)SC_NC * n * 8, st));
+    AV1G_HIP_CHECK(hipMemsetAsync(any, 0, 4, st));
     if (total) {
         const uint32_t grid = (total + SC_WPB - 1) / SC_WPB;
-        if (bd == 10) k_sc_count<uint16_t><<<grid, SC_WPB * 32, 0, st>>>(dImg, n, total, bd, cnt);
-        else k_sc_count<uint8_t><<<grid, SC_WPB * 32, 0, st>>>(dImg, n, total, bd, cnt);
+        if (bd == 10) k_sc_count<uint16_t><<<grid, SC_WPB * 32, 0, st>>>(dImg, n, total, bd, cnt), AV1G_HIP_LAUNCHED("k_sc_count", st);
+        else k_sc_count<uint8_t><<<grid, SC_WPB * 32, 0, st>>>(dImg, n, total, bd, cnt), AV1G_HIP_LAUNCHED("k_sc_count", st);
     }
-    k_sc_decide<<<(n + 63) / 64, 64, 0, st>>>(cnt, dImg, n, any);
+    k_sc_decide<<<(n + 63) / 64, 64, 0, st>>>(cnt, dImg, n, any), AV1G_HIP_LAUNCHED("k_sc_decide", st);
     if (getenv("GP_SC_DEBUG")) {   // per image: the counters and the scores (> 1: screen content; the decision: with the range)
         std::vector<unsigned long long> c(SC_NC * n);
-        hipMemcpyAsync(c.data(), cnt, SC_NC * n * 8, hipMemcpyDeviceToHost, st);
-        hipStreamSynchronize(st);
+        AV1G_HIP_CHECK(hipMemcpyAsync(c.data(), cnt, SC_NC * n * 8, hipMemcpyDeviceToHost, st));
+        AV1G_HIP_CHECK(hipStreamSynchronize(st));
         for (int i = 0; i < n; i++) {
             const unsigned long long *q = &c[SC_NC * i];
             const int w = hImg[i].W, h = hImg[i].H;
@@ -357,11 +421,11 @@ void gp_launch_sc_detect(GpImage *dImg, const GpImage *hImg, int n, int bd, unsi
 
 void gp_launch_ssim_map(const uint8_t *y, int pitch, int MiCols, int MiRows, float *out, double *sum, hipStream_t st, int bd) {
     const int cols16 = (MiCols + 3) / 4, rows16 = (MiRows + 3) / 4, n = cols16 * rows16;
-    hipMemsetAsync(sum, 0, sizeof(double), st);
+    AV1G_HIP_CHECK(hipMemsetAsync(sum, 0, sizeof(double), st));
     if (bd == 10)
-        k_ssim_cells<10><<<(n + 127) / 128, 128, 0, st>>>((const uint16_t *)y, pitch, MiCols, MiRows, cols16, rows16, out, sum);
-    else k_ssim_cells<8><<<(n + 127) / 128, 128, 0, st>>>(y, pitch, MiCols, MiRows, cols16, rows16, out, sum);
-    k_ssim_norm<<<(n + 255) / 256, 256, 0, st>>>(out, n, sum);
+        k_ssim_cells<10><<<(n + 127) / 128, 128, 0, st>>>((const uint16_t *)y, pitch, MiCols, MiRows, cols16, rows16, out, sum), AV1G_HIP_LAUNCHED("k_ssim_cells", st);
+    else k_ssim_cells<8><<<(n + 127) / 128, 128, 0, st>>>(y, pitch, MiCols, MiRows, cols16, rows16, out, sum), AV1G_HIP_LAUNCHED("k_ssim_cells", st);
+    k_ssim_norm<<<(n + 255) / 256, 256, 0, st>>>(out, n, sum), AV1G_HIP_LAUNCHED("k_ssim_norm", st);
 }
 
 // 8-bit YCbCr planes -> 10-bit (front ends with --depth 10, sources with 8 bits per sample): the full-range
@@ -385,7 +449,7 @@ __global__ void k_to10(const uint8_t *src, int sp, uint16_t *dst, int dp, int w,
 }
 void gp_launch_to10(const uint8_t *src, int spitch, uint16_t *dst, int dpitch, int w, int h, int chroma, hipStream_t st) {
     if (w <= 0 || h <= 0) return;
-    k_to10<<<dim3((w + 255) / 256, h), 256, 0, st>>>(src, spitch, dst, dpitch, w, h, chroma);
+    k_to10<<<dim3((w + 255) / 256, h), 256, 0, st>>>(src, spitch, dst, dpitch, w, h, chroma), AV1G_HIP_LAUNCHED("k_to10", st);
 }
 
 // Crop + resize (gp_frames_transform), separable: a vertical pass into a float plane (all columns of the source
@@ -453,12 +517,12 @@ void gp_launch_resize(const void *src, int spitch, int in10, int sx0, int tw, co
                       int ah, int out10, int chroma, const void *alpha, int apitch, int as, hipStream_t st) {
     if (in10)
         k_rz_v<<<dim3((tw + 127) / 128, oh), 128, 0, st>>>((const uint16_t *)src, spitch, sx0, tw, ystart, yw, ytaps, tmp, oh,
-                                                           (const uint16_t *)alpha, apitch, as);
+                                                           (const uint16_t *)alpha, apitch, as), AV1G_HIP_LAUNCHED("k_rz_v", st);
     else
         k_rz_v<<<dim3((tw + 127) / 128, oh), 128, 0, st>>>((const uint8_t *)src, spitch, sx0, tw, ystart, yw, ytaps, tmp, oh,
-                                                           (const uint8_t *)alpha, apitch, as);
+                                                           (const uint8_t *)alpha, apitch, as), AV1G_HIP_LAUNCHED("k_rz_v", st);
     k_rz_h<<<dim3((aw + 127) / 128, ah), 128, 0, st>>>(tmp, tw, sx0, xstart, xw, xtaps, ow, oh, dst, dpitch, aw, ah, in10, out10,
-                                                       chroma, alpha != nullptr);
+                                                       chroma, alpha != nullptr), AV1G_HIP_LAUNCHED("k_rz_h", st);
 }
 
 void gp_launch_analysis(const GpBatch &B, const GpParams &P, const uint32_t *shTotal, hipStream_t st, int bd, const GpLive *live) {
@@ -472,8 +536,8 @@ void gp_launch_analysis(const GpBatch &B, const GpParams &P, const uint32_t *shT
 
 void gp_launch_dp(const GpBatch &B, const GpParams &P, hipStream_t st, int bd) {
     if (!B.nSb) return;
-    if (bd == 10) k_dp<10><<<(B.nSb + 63) / 64, 64, 0, st>>>(B, P, GpDpStage{});
-    else k_dp<8><<<(B.nSb + 63) / 64, 64, 0, st>>>(B, P, GpDpStage{});
+    if (bd == 10) k_dp<10><<<(B.nSb + 63) / 64, 64, 0, st>>>(B, P, GpDpStage{}), AV1G_HIP_LAUNCHED("k_dp", st);
+    else k_dp<8><<<(B.nSb + 63) / 64, 64, 0, st>>>(B, P, GpDpStage{}), AV1G_HIP_LAUNCHED("k_dp", st);
 }
 
 void gp_launch_pack(const GpBatch &B, const GpPackOff *dOff, av1g_block *oB, uint32_t *oBT, av1g_txb *oT, int16_t *oC,
@@ -483,7 +547,7 @@ void gp_launch_pack(const GpBatch &B, const GpPackOff *dOff, av1g_block *oB, uin
 void gp_launch_pack_counts(const GpBatch &B, const GpPackOff *dOff, av1g_block *oB, uint32_t *oBT, av1g_txb *oT, int16_t *oC,
                            const GpPackAux &aux, hipStream_t st, av1g_palette *oP, uint8_t *oM, uint32_t *itemCount, int reducedTxSet) {
     if (!B.nSb) return;
-    k_pack<<<B.nSb, 256, 0, st>>>(B, dOff, oB, oBT, oT, oC, aux, oP, oM, itemCount, reducedTxSet);
+    k_pack<<<B.nSb, 256, 0, st>>>(B, dOff, oB, oBT, oT, oC, aux, oP, oM, itemCount, reducedTxSet), AV1G_HIP_LAUNCHED("k_pack", st);
 }
 
 // ---------------------------------------------------------------------------
@@ -670,7 +734,7 @@ int gp_recon_prepare(int bd, bool k420, bool k444) {
             int (*const up[])(const GpHostTables *) = {gp_upload_tables_recon, gp_upload_tables_recon_444_8,
                                                        gp_upload_tables_recon_420_10, gp_upload_tables_recon_444_10};
             rc[v] = up[v](&hostTables);
-            if (!rc[v] && hipStreamSynchronize(0) != hipSuccess) rc[v] = -1;
+            if (!rc[v] && AV1G_HIP_CHECK(hipStreamSynchronize(0)) != hipSuccess) rc[v] = -1;
         });
         return rc[v];
     };
@@ -688,7 +752,7 @@ int gp_staged_prepare() {
     static int rc;
     std::call_once(once, []() {
         rc = gp_upload_tables_an_x(&hostTables);
-        if (!rc && hipStreamSynchronize(0) != hipSuccess) rc = -1;
+        if (!rc && AV1G_HIP_CHECK(hipStreamSynchronize(0)) != hipSuccess) rc = -1;
     });
     return rc;
 }

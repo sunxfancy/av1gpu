@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // GPU kernels of the ingest.
 //
 // idct_kernel   : one thread per 8x8 block; dequantize + libjpeg-turbo jpeg_idct_islow
@@ -129,7 +130,7 @@ __global__ void __launch_bounds__(128) idct_kernel(const short *__restrict__ coe
       e_v += b * b;
     }
     nnz -= (ws[0] != 0);
-    float4 *am = reinterpret_cast<float4 *>(act_base + P.act_off);
+    float4 *am = reinterpret_cast<float4 *>((P.act_in_native ? native : act_base) + P.act_off);
     am[(size_t)by * P.act_pitch + bx] = make_float4(e_all * (1.f / 64.f), e_h * (1.f / 64.f),
                                                     e_v * (1.f / 64.f), (float)nnz);
   }
@@ -311,7 +312,7 @@ __constant__ float kDct8[8][8];  // kDct8[k][n] = c_k cos((2n+1) k pi / 16), ort
 
 __global__ void __launch_bounds__(128) act_pixel_kernel(const ActPixDesc *__restrict__ ds, int n, long long total,
                                                         const uint16_t *__restrict__ qts,
-                                                        const uint8_t *__restrict__ native, uint8_t *__restrict__ act_base) {
+                                                        uint8_t *__restrict__ native, uint8_t *__restrict__ act_base) {
   long long g = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= total) return;
   int lo = 0, hi = n - 1;
@@ -357,14 +358,14 @@ __global__ void __launch_bounds__(128) act_pixel_kernel(const ActPixDesc *__rest
       }
     }
   }
-  float4 *am = reinterpret_cast<float4 *>(act_base + D.act_off);
+  float4 *am = reinterpret_cast<float4 *>((D.act_in_native ? native : act_base) + D.act_off);
   am[(size_t)by * D.act_pitch + bx] = make_float4(e_all * (1.f / 64.f), e_h * (1.f / 64.f), e_v * (1.f / 64.f), nnz);
 }
 
-void launch_act_pixels(const ActPixDesc *d, int n, long long total, const uint16_t *qts, const uint8_t *native,
+void launch_act_pixels(const ActPixDesc *d, int n, long long total, const uint16_t *qts, uint8_t *native,
                        uint8_t *act_base, hipStream_t s) {
   if (total <= 0 || n <= 0) return;
-  act_pixel_kernel<<<(unsigned)((total + 127) / 128), 128, 0, s>>>(d, n, total, qts, native, act_base);
+  act_pixel_kernel<<<(unsigned)((total + 127) / 128), 128, 0, s>>>(d, n, total, qts, native, act_base), AV1G_HIP_LAUNCHED("act_pixel_kernel", s);
 }
 
 // Eager module load + constant upload, called from ingest_create.  With CUDA lazy loading the
@@ -375,12 +376,12 @@ hipError_t kernels_warmup() {
   constexpr double kPi = 3.14159265358979323846;
   for (int k = 0; k < 8; ++k)
     for (int i = 0; i < 8; ++i) m[k][i] = (float)((k == 0 ? sqrt(0.125) : 0.5) * cos((2 * i + 1) * k * kPi / 16.0));
-  hipError_t e = hipMemcpyToSymbol(HIP_SYMBOL(kDct8), m, sizeof(m));
+  hipError_t e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(kDct8), m, sizeof(m)));
   hipFuncAttributes a;
-  if (e == hipSuccess) e = hipFuncGetAttributes(&a, reinterpret_cast<const void*>(idct_kernel));
-  if (e == hipSuccess) e = hipFuncGetAttributes(&a, reinterpret_cast<const void*>(finalize_kernel));
-  if (e == hipSuccess) e = hipFuncGetAttributes(&a, reinterpret_cast<const void*>(act_pixel_kernel));
-  if (e == hipSuccess) e = hipFuncGetAttributes(&a, reinterpret_cast<const void*>(act_remap_kernel));
+  if (e == hipSuccess) e = AV1G_HIP_CHECK(hipFuncGetAttributes(&a, reinterpret_cast<const void*>(idct_kernel)));
+  if (e == hipSuccess) e = AV1G_HIP_CHECK(hipFuncGetAttributes(&a, reinterpret_cast<const void*>(finalize_kernel)));
+  if (e == hipSuccess) e = AV1G_HIP_CHECK(hipFuncGetAttributes(&a, reinterpret_cast<const void*>(act_pixel_kernel)));
+  if (e == hipSuccess) e = AV1G_HIP_CHECK(hipFuncGetAttributes(&a, reinterpret_cast<const void*>(act_remap_kernel)));
   return e;
 }
 
@@ -389,19 +390,19 @@ void launch_idct(const short *coef, long long total_blocks, const PlaneDesc *pla
   if (total_blocks <= 0) return;
   const int tpb = 128;
   idct_kernel<<<(unsigned)((total_blocks + tpb - 1) / tpb), tpb, 0, s>>>(coef, total_blocks, planes, nplanes,
-                                                                         qts, native, act_base);
+                                                                         qts, native, act_base), AV1G_HIP_LAUNCHED("idct_kernel", s);
 }
 
 void launch_finalize(const OutDesc *outs, int nouts, long long total_tiles, const PlaneDesc *planes,
                      const uint8_t *native, uint8_t *pool, hipStream_t s) {
   if (total_tiles <= 0) return;
-  finalize_kernel<<<(unsigned)total_tiles, 256, 0, s>>>(outs, nouts, planes, native, pool);
+  finalize_kernel<<<(unsigned)total_tiles, 256, 0, s>>>(outs, nouts, planes, native, pool), AV1G_HIP_LAUNCHED("finalize_kernel", s);
 }
 
 void launch_act_remap(const ActDesc *d, int n, long long total, const uint8_t *native, uint8_t *pool,
                       hipStream_t s) {
   if (total <= 0 || n <= 0) return;
-  act_remap_kernel<<<(unsigned)((total + 255) / 256), 256, 0, s>>>(d, n, total, native, pool);
+  act_remap_kernel<<<(unsigned)((total + 255) / 256), 256, 0, s>>>(d, n, total, native, pool), AV1G_HIP_LAUNCHED("act_remap_kernel", s);
 }
 
 }  // namespace ingest

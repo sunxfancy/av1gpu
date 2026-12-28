@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // The staged analysis (--topdown / --prune-41, an_stage.h): its MODE 1 analysis kernels (the listed shapes'),
 // the block lists (k_an_list), the DP stages (k_dp<BD, true>) and the host sequence of stages.  A module of its own:
 // its tables are uploaded by gp_staged_prepare (k_misc.cu) only for an encoder with a switch on, so a process without
@@ -64,14 +65,14 @@ static void gp_launch_an_list(const GpBatch &B, const GpParams &P, const GpAnLis
     for (int k = 0; k < L.n; k++) mx = L.s[k].total > mx ? L.s[k].total : mx;
     if (!mx) return;
     const dim3 grid((mx + 127) / 128, (unsigned)L.n);
-    if (bd == 10) k_an_list<10><<<grid, 128, 0, st>>>(B, P, L);
-    else k_an_list<8><<<grid, 128, 0, st>>>(B, P, L);
+    if (bd == 10) k_an_list<10><<<grid, 128, 0, st>>>(B, P, L), AV1G_HIP_LAUNCHED("k_an_list", st);
+    else k_an_list<8><<<grid, 128, 0, st>>>(B, P, L), AV1G_HIP_LAUNCHED("k_an_list", st);
 }
 
 static void gp_launch_dp_stage(const GpBatch &B, const GpParams &P, const GpDpStage &S, hipStream_t st, int bd) {
     if (!B.nSb) return;
-    if (bd == 10) k_dp<10, true><<<(B.nSb + 63) / 64, 64, 0, st>>>(B, P, S);
-    else k_dp<8, true><<<(B.nSb + 63) / 64, 64, 0, st>>>(B, P, S);
+    if (bd == 10) k_dp<10, true><<<(B.nSb + 63) / 64, 64, 0, st>>>(B, P, S), AV1G_HIP_LAUNCHED("k_dp", st);
+    else k_dp<8, true><<<(B.nSb + 63) / 64, 64, 0, st>>>(B, P, S), AV1G_HIP_LAUNCHED("k_dp", st);
 }
 
 // The MODE 1 kernels, with the default launchers' kernel and launch shape for each listed shape (keep them in step:
@@ -80,18 +81,18 @@ template <int W, int H, int BS, int NW>
 static void launch_x_warp(const GpBatch &B, const GpParams &P, uint32_t n, const GpLive &L, hipStream_t st, int bd, const GpAnX &x) {
     uint32_t grid = (n + NW - 1) / NW;
     if (grid > (1u << 30)) grid = 1u << 30;
-    if (bd == 10) k_analysis<W, H, BS, NW, 10, 1><<<grid, NW * 32, 0, st>>>(B, P, n, L, x);
-    else k_analysis<W, H, BS, NW, 8, 1><<<grid, NW * 32, 0, st>>>(B, P, n, L, x);
+    if (bd == 10) k_analysis<W, H, BS, NW, 10, 1><<<grid, NW * 32, 0, st>>>(B, P, n, L, x), AV1G_HIP_LAUNCHED("k_analysis", st);
+    else k_analysis<W, H, BS, NW, 8, 1><<<grid, NW * 32, 0, st>>>(B, P, n, L, x), AV1G_HIP_LAUNCHED("k_analysis", st);
 }
 template <int W, int H, int BS>
 static void launch_x_small(const GpBatch &B, const GpParams &P, uint32_t n, const GpLive &L, hipStream_t st, int bd, const GpAnX &x) {
     const uint32_t grid = (n + 127) / 128;
     if constexpr (W == 4 && H <= 8) {   // 4x4, 4x8: 6 CTAs per SM (k_analysis_small.cuh)
-        if (bd == 10) k_analysis_small6<W, H, BS, 10, 1><<<grid, 128, 0, st>>>(B, P, n, L, x);
-        else k_analysis_small6<W, H, BS, 8, 1><<<grid, 128, 0, st>>>(B, P, n, L, x);
+        if (bd == 10) k_analysis_small6<W, H, BS, 10, 1><<<grid, 128, 0, st>>>(B, P, n, L, x), AV1G_HIP_LAUNCHED("k_analysis_small6", st);
+        else k_analysis_small6<W, H, BS, 8, 1><<<grid, 128, 0, st>>>(B, P, n, L, x), AV1G_HIP_LAUNCHED("k_analysis_small6", st);
     } else {
-        if (bd == 10) k_analysis_small<W, H, BS, 10, 1><<<grid, 128, 0, st>>>(B, P, n, L, x);
-        else k_analysis_small<W, H, BS, 8, 1><<<grid, 128, 0, st>>>(B, P, n, L, x);
+        if (bd == 10) k_analysis_small<W, H, BS, 10, 1><<<grid, 128, 0, st>>>(B, P, n, L, x), AV1G_HIP_LAUNCHED("k_analysis_small", st);
+        else k_analysis_small<W, H, BS, 8, 1><<<grid, 128, 0, st>>>(B, P, n, L, x), AV1G_HIP_LAUNCHED("k_analysis_small", st);
     }
 }
 
@@ -130,7 +131,7 @@ void gp_launch_analysis_staged(const GpBatch &B, const GpParams &P, const uint32
         stage[sg] |= 1u << s;
         if (sg >= 2) { xs[s].list = R.list[s]; xs[s].count = R.count + s; }
     }
-    if (staged) hipMemsetAsync(R.count, 0, GP_NSHAPES * sizeof(uint32_t), st);
+    if (staged) AV1G_HIP_CHECK(hipMemsetAsync(R.count, 0, GP_NSHAPES * sizeof(uint32_t), st));
     uint32_t done = 0;
     // a stage's shapes (large to small, as gp_launch_analysis), then their chroma term and palette candidates, which the
     // next DP stage sees

@@ -1,3 +1,5 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
 // varboost.cu - GPU variance boost (libaom tune=iq deltaq-mode 6).  See av1f/varboost_gpu.h.
 //
 // k_sb_stats: 4 SBs per 256-thread block; thread = one 8x8 block (8 x 8-byte loads), integer
@@ -152,15 +154,15 @@ extern "C" int av1f_vb_build_luts_bd(uint8_t *d_luts, int strength, int bd, hipS
     for (int b = 0; b < 256; b++)
         for (int v = 0; v < 1024; v++)
             h[b * 1024 + v] = (uint8_t)(b == 0 ? 0 : av1f_varboost_qindex(b, (unsigned)v, strength, bd == 10 ? 10 : 8));
-    hipError_t e = hipMemcpyAsync(d_luts, h.data(), h.size(), hipMemcpyHostToDevice, s);
-    if (!e) e = hipStreamSynchronize(s);  // h is reused by the next call
+    hipError_t e = AV1G_HIP_CHECK(hipMemcpyAsync(d_luts, h.data(), h.size(), hipMemcpyHostToDevice, s));
+    if (!e) e = AV1G_HIP_CHECK(av1g_hip::synchronize(s));  // h is reused by the next call
     return (int)e;
 }
 
 // Device-side LUT (for reference / tests only - see above).
 extern "C" int av1f_vb_build_luts_device(uint8_t *d_luts, int strength, hipStream_t s) {
-    k_vb_luts<<<256 * 1024 / 256, 256, 0, s>>>(d_luts, strength);
-    return (int)hipGetLastError();
+    k_vb_luts<<<256 * 1024 / 256, 256, 0, s>>>(d_luts, strength), AV1G_HIP_LAUNCHED("k_vb_luts", s);
+    return (int)av1g_hip::last(__FILE__, __LINE__);
 }
 
 extern "C" int av1f_varboost(const av1f_vb_desc *d_desc, int n, uint32_t total, const uint8_t *d_luts, int order,
@@ -171,14 +173,14 @@ extern "C" int av1f_varboost_bd(const av1f_vb_desc *d_desc, int n, uint32_t tota
                                 uint32_t *d_sb_var, uint8_t *d_sb_target, uint8_t *d_sb_qindex, hipStream_t s) {
     uint8_t *tgt = d_sb_target;
     if (!tgt) {
-        hipError_t e = hipMallocAsync(&tgt, total, s);
+        hipError_t e = AV1G_HIP_CHECK(av1g_hip::allocate(&tgt, total, s));
         if (e) return (int)e;
     }
-    if (bd == 10) k_sb_stats<10><<<(total + 3) / 4, 256, 0, s>>>(d_desc, n, total, d_luts, d_sb_var, tgt);
-    else k_sb_stats<8><<<(total + 3) / 4, 256, 0, s>>>(d_desc, n, total, d_luts, d_sb_var, tgt);
-    k_sb_round<<<n, 128, 0, s>>>(d_desc, n, tgt, d_sb_qindex, order);
-    if (!d_sb_target) hipFreeAsync(tgt, s);
-    return (int)hipGetLastError();
+    if (bd == 10) k_sb_stats<10><<<(total + 3) / 4, 256, 0, s>>>(d_desc, n, total, d_luts, d_sb_var, tgt), AV1G_HIP_LAUNCHED("k_sb_stats", s);
+    else k_sb_stats<8><<<(total + 3) / 4, 256, 0, s>>>(d_desc, n, total, d_luts, d_sb_var, tgt), AV1G_HIP_LAUNCHED("k_sb_stats", s);
+    k_sb_round<<<n, 128, 0, s>>>(d_desc, n, tgt, d_sb_qindex, order), AV1G_HIP_LAUNCHED("k_sb_round", s);
+    if (!d_sb_target) AV1G_HIP_CHECK(av1g_hip::retire(tgt, s));
+    return (int)av1g_hip::last(__FILE__, __LINE__);
 }
 
 extern "C" int av1f_varboost_host(const uint8_t *y, int pitch, int width, int height, int base, int tcl2, int trl2, int order,
@@ -193,22 +195,22 @@ extern "C" int av1f_varboost_host_bd(const void *y, int pitch, int width, int he
     uint32_t *dv;
     av1f_vb_desc *dd;
     const size_t bytes = (size_t)pitch * rows * 64 * (bd == 10 ? 2 : 1);
-    hipMalloc(&dy, bytes);
-    hipMalloc(&dl, 256 * 1024);
-    hipMalloc(&dt, nsb);
-    hipMalloc(&dq, nsb);
-    hipMalloc(&dv, 4 * nsb);
-    hipMalloc(&dd, sizeof(av1f_vb_desc));
-    hipMemcpy(dy, y, bytes, hipMemcpyHostToDevice);
+    AV1G_HIP_CHECK(hipMalloc(&dy, bytes));
+    AV1G_HIP_CHECK(hipMalloc(&dl, 256 * 1024));
+    AV1G_HIP_CHECK(hipMalloc(&dt, nsb));
+    AV1G_HIP_CHECK(hipMalloc(&dq, nsb));
+    AV1G_HIP_CHECK(hipMalloc(&dv, 4 * nsb));
+    AV1G_HIP_CHECK(hipMalloc(&dd, sizeof(av1f_vb_desc)));
+    AV1G_HIP_CHECK(hipMemcpy(dy, y, bytes, hipMemcpyHostToDevice));
     av1f_vb_desc d = {dy, pitch, width, height, base, tcl2, trl2, 0, bd == 10 ? 10 : 8};
-    hipMemcpy(dd, &d, sizeof d, hipMemcpyHostToDevice);
+    AV1G_HIP_CHECK(hipMemcpy(dd, &d, sizeof d, hipMemcpyHostToDevice));
     av1f_vb_build_luts_bd(dl, strength, bd, 0);
     int rc = av1f_varboost_bd(dd, 1, nsb, dl, order, bd == 10 ? 10 : 8, dv, dt, dq, 0);
-    hipDeviceSynchronize();
-    if (!rc) rc = (int)hipGetLastError();
-    if (sb_var) hipMemcpy(sb_var, dv, 4 * nsb, hipMemcpyDeviceToHost);
-    if (sb_target) hipMemcpy(sb_target, dt, nsb, hipMemcpyDeviceToHost);
-    if (sb_qindex) hipMemcpy(sb_qindex, dq, nsb, hipMemcpyDeviceToHost);
-    hipFree(dy); hipFree(dl); hipFree(dt); hipFree(dq); hipFree(dv); hipFree(dd);
+    AV1G_HIP_CHECK(hipDeviceSynchronize());
+    if (!rc) rc = (int)av1g_hip::last(__FILE__, __LINE__);
+    if (sb_var) AV1G_HIP_CHECK(hipMemcpy(sb_var, dv, 4 * nsb, hipMemcpyDeviceToHost));
+    if (sb_target) AV1G_HIP_CHECK(hipMemcpy(sb_target, dt, nsb, hipMemcpyDeviceToHost));
+    if (sb_qindex) AV1G_HIP_CHECK(hipMemcpy(sb_qindex, dq, nsb, hipMemcpyDeviceToHost));
+    AV1G_HIP_CHECK(hipFree(dy)); AV1G_HIP_CHECK(hipFree(dl)); AV1G_HIP_CHECK(hipFree(dt)); AV1G_HIP_CHECK(hipFree(dq)); AV1G_HIP_CHECK(hipFree(dv)); AV1G_HIP_CHECK(hipFree(dd));
     return rc;
 }

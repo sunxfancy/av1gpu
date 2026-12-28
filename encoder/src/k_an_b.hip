@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // open-loop analysis kernels (8x16, 16x8, 16x16, 8x32, 32x8).
 #include "kernels.h"
 #include "dev_common.hiph"
@@ -18,8 +19,8 @@ static void launch_an(const GpBatch &B, const GpParams &P, const GpLive &L, uint
     uint32_t grid = (n + NW - 1) / NW;
     // non-persistent grid: short CTAs let the hardware scheduler interleave other streams (recon wavefronts)
     if (grid > (1u << 30)) grid = 1u << 30;
-    if (bd == 10) k_analysis<W, H, BS, NW, 10><<<grid, NW * 32, 0, st>>>(B, P, n, L, GpAnX{});
-    else k_analysis<W, H, BS, NW, 8><<<grid, NW * 32, 0, st>>>(B, P, n, L, GpAnX{});
+    if (bd == 10) k_analysis<W, H, BS, NW, 10><<<grid, NW * 32, 0, st>>>(B, P, n, L, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis", st);
+    else k_analysis<W, H, BS, NW, 8><<<grid, NW * 32, 0, st>>>(B, P, n, L, GpAnX{}), AV1G_HIP_LAUNCHED("k_analysis", st);
 }
 
 // xs (null: none): per shape, the options of the staged analysis; mask: the shapes to launch (AV1G_BLOCK_* bits)

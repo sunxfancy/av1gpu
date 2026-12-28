@@ -181,6 +181,9 @@ int ingest_get_fallbacks(ingest_ctx *c, ingest_fallback *out, int cap);
 void ingest_get_stats(ingest_ctx *c, ingest_stats *out);
 /* Copies the first pipeline error message (empty if none); returns its length. */
 int ingest_last_error(ingest_ctx *c, char *buf, int len);
+#ifdef AV1GPU_USE_HIP
+void ingest_request_stop(ingest_ctx *c);
+#endif
 void ingest_destroy(ingest_ctx *c);
 
 /* ---- reference / utility entry points (CPU, used by tests and benches) ---- */

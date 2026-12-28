@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // chroma term of the open-loop analysis (GpParams::uvInDp), all shapes.
 #include "kernels.h"
 #include "dev_common.hiph"
@@ -12,12 +13,12 @@ static void launch_uv(const GpBatch &B, const GpParams &P, uint32_t n, hipStream
     // non-persistent grid: short CTAs let the hardware scheduler interleave other streams (recon wavefronts)
     if (grid > (1u << 30)) grid = 1u << 30;
     if (bd == 10) {
-        if (B.any420) k_analysis_uv<W, H, BS, 4, 1, 10><<<grid, 128, 0, st>>>(B, P, n);
-        if (B.any444) k_analysis_uv<W, H, BS, 4, 0, 10><<<grid, 128, 0, st>>>(B, P, n);
+        if (B.any420) k_analysis_uv<W, H, BS, 4, 1, 10><<<grid, 128, 0, st>>>(B, P, n), AV1G_HIP_LAUNCHED("k_analysis_uv", st);
+        if (B.any444) k_analysis_uv<W, H, BS, 4, 0, 10><<<grid, 128, 0, st>>>(B, P, n), AV1G_HIP_LAUNCHED("k_analysis_uv", st);
         return;
     }
-    if (B.any420) k_analysis_uv<W, H, BS, 4, 1><<<grid, 128, 0, st>>>(B, P, n);   // 4:2:0 images
-    if (B.any444) k_analysis_uv<W, H, BS, 4, 0><<<grid, 128, 0, st>>>(B, P, n);   // 4:4:4 images
+    if (B.any420) k_analysis_uv<W, H, BS, 4, 1><<<grid, 128, 0, st>>>(B, P, n), AV1G_HIP_LAUNCHED("k_analysis_uv", st);   // 4:2:0 images
+    if (B.any444) k_analysis_uv<W, H, BS, 4, 0><<<grid, 128, 0, st>>>(B, P, n), AV1G_HIP_LAUNCHED("k_analysis_uv", st);   // 4:4:4 images
 }
 
 void gp_launch_an_uv(const GpBatch &B, const GpParams &P, const uint32_t *shTotal, hipStream_t st, int bd) {

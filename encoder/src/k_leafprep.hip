@@ -1,3 +1,5 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
 // Open-loop shortlists for the closed loop ("open-loop shortlists, closed-loop picks"): between the partition DP and the
 // wavefront, on the encoder stream (no host synchronisation), in parallel over every leaf of the batch.  k_recon runs per
 // wavefront step and a step lasts as long as its slowest superblock, so work moved from a superblock's serial chain to
@@ -388,27 +390,27 @@ int gp_launch_leafprep(const GpBatch &B, const GpParams &P, hipStream_t st, int 
     const size_t slots = (size_t)B.nSb * GP_MAX_LEAVES;
     LpWork W;
     char *mem = nullptr;
-    hipError_t e = hipMallocAsync((void **)&mem, 16 + slots * (B.uvShort ? 4 : 0) + slots * (B.txShort ? 4 : 0) + slots, st);
+    hipError_t e = AV1G_HIP_CHECK(av1g_hip::allocate((void **)&mem, 16 + slots * (B.uvShort ? 4 : 0) + slots * (B.txShort ? 4 : 0) + slots, st));
     if (e != hipSuccess) return (int)e;
     W.cnt = (uint32_t *)mem;
     W.uvItem = (uint32_t *)(mem + 16);
     W.txItem = W.uvItem + (B.uvShort ? slots : 0);
     W.flags = (uint8_t *)(W.txItem + (B.txShort ? slots : 0));
-    e = hipMemsetAsync(W.cnt, 0, 8, st);
+    e = AV1G_HIP_CHECK(hipMemsetAsync(W.cnt, 0, 8, st));
     if (e == hipSuccess) {
         // one warp per list entry, grid-strided; about 8 leaves per superblock: one warp per superblock
         const unsigned grid = (unsigned)std::max<uint32_t>(1, (B.nSb + LP_NW - 1) / LP_NW);
-        k_lp_index<<<B.nSb, LP_IX_NT, 0, st>>>(B, P, W);
+        k_lp_index<<<B.nSb, LP_IX_NT, 0, st>>>(B, P, W), AV1G_HIP_LAUNCHED("k_lp_index", st);
         if (bd == 10) {
-            if (B.uvShort) k_lp_uv<10><<<grid, LP_NT, 0, st>>>(B, P, W);
-            if (B.txShort) k_lp_tx<10><<<grid, LP_NT, 0, st>>>(B, P, W);
+            if (B.uvShort) k_lp_uv<10><<<grid, LP_NT, 0, st>>>(B, P, W), AV1G_HIP_LAUNCHED("k_lp_uv", st);
+            if (B.txShort) k_lp_tx<10><<<grid, LP_NT, 0, st>>>(B, P, W), AV1G_HIP_LAUNCHED("k_lp_tx", st);
         } else {
-            if (B.uvShort) k_lp_uv<8><<<grid, LP_NT, 0, st>>>(B, P, W);
-            if (B.txShort) k_lp_tx<8><<<grid, LP_NT, 0, st>>>(B, P, W);
+            if (B.uvShort) k_lp_uv<8><<<grid, LP_NT, 0, st>>>(B, P, W), AV1G_HIP_LAUNCHED("k_lp_uv", st);
+            if (B.txShort) k_lp_tx<8><<<grid, LP_NT, 0, st>>>(B, P, W), AV1G_HIP_LAUNCHED("k_lp_tx", st);
         }
-        e = hipGetLastError();
+        e = av1g_hip::last(__FILE__, __LINE__);
     }
-    const hipError_t f = hipFreeAsync(mem, st);
+    const hipError_t f = AV1G_HIP_CHECK(av1g_hip::retire(mem, st));
     return (int)(e != hipSuccess ? e : f);
 }
 
@@ -418,7 +420,7 @@ int gp_leafprep_prepare() {
     static int rc = 0;
     std::call_once(once, []() {
         rc = gp_upload_tables_leafprep(gp_host_tables());
-        if (!rc && hipStreamSynchronize(0) != hipSuccess) rc = -1;
+        if (!rc && AV1G_HIP_CHECK(av1g_hip::synchronize(0)) != hipSuccess) rc = -1;
     });
     return rc;
 }

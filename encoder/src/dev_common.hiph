@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // device-side tables and helpers (included once, by kernels.cu).
 #pragma once
 #include <hip/hip_runtime.h>
@@ -63,15 +64,15 @@ using namespace GP_TABLE_NAMESPACE;
 #define GP_DEFINE_TABLE_UPLOAD(name)                                                              \
     int name(const GpHostTables *h) {                                                             \
         hipError_t e = hipSuccess;                                                              \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_fwd), h->fwd, sizeof h->fwd);               \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_fwdT), h->fwdT, sizeof h->fwdT);            \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_fwdOff), h->fwdOff, sizeof h->fwdOff);      \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_txg), h->txg, sizeof h->txg);               \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_txScale), h->txScale, sizeof h->txScale);   \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_cost), h->cost, sizeof h->cost);            \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_avgYMode), h->avgYMode, sizeof h->avgYMode); \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_avgPart), h->avgPart, sizeof h->avgPart);   \
-        if (e == hipSuccess) e = hipMemcpyToSymbol(HIP_SYMBOL(g_avgSkip0), &h->avgSkip0, sizeof h->avgSkip0); \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_fwd), h->fwd, sizeof h->fwd));               \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_fwdT), h->fwdT, sizeof h->fwdT));            \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_fwdOff), h->fwdOff, sizeof h->fwdOff));      \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_txg), h->txg, sizeof h->txg));               \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_txScale), h->txScale, sizeof h->txScale));   \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_cost), h->cost, sizeof h->cost));            \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_avgYMode), h->avgYMode, sizeof h->avgYMode)); \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_avgPart), h->avgPart, sizeof h->avgPart));   \
+        if (e == hipSuccess) e = AV1G_HIP_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_avgSkip0), &h->avgSkip0, sizeof h->avgSkip0)); \
         if (e != hipSuccess) fprintf(stderr, "%s: %s\n", #name, hipGetErrorString(e));           \
         return e == hipSuccess ? 0 : -1;                                                         \
     }

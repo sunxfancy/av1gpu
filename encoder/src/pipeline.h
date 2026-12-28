@@ -194,6 +194,12 @@ class GpEncoder {
 public:
     GpEncoder();
     ~GpEncoder();
+#ifdef AV1GPU_USE_HIP
+    GpEncoder(const GpEncoder &) = delete;
+    GpEncoder &operator=(const GpEncoder &) = delete;
+    // After an unconfirmed recon failure, retain inputs until device teardown.
+    bool reconUnjoined() const { return reconUnjoined_; }
+#endif
     int init(const GpConfig &cfg, std::string &err);
     // Encode a batch of frames (all on the GPU at once).  Decisions + reconstruction; entropy coding is
     // done separately (gp_entropy_*).
@@ -205,6 +211,9 @@ public:
 
 private:
     GpConfig cfg_;
+#ifdef AV1GPU_USE_HIP
+    bool reconUnjoined_ = false;
+#endif
     av1g_gpu_event ev_[9];
     av1g_gpu_event evx_[2];
     av1g_gpu_stream hiSt_ = nullptr;   // high-priority stream for the wavefront

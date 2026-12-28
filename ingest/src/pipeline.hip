@@ -1,3 +1,5 @@
+#include "../../av1core/include/av1g/hip_workspace.h"
+#include "../../av1core/include/av1g/hip_check.h"
 // Ingest pipeline: CPU entropy-decode workers -> pinned arena -> batcher (H2D + GPU IDCT/finalize)
 // -> consumer (ingest_next_batch / ingest_release_batch).  See ingest_api.h for the contract.
 #ifdef _WIN32
@@ -37,10 +39,9 @@
 #include <vector>
 
 #include <hip/hip_runtime.h>
-#ifdef AV1GPU_HAVE_ROCJPEG
-#include <rocjpeg/rocjpeg.h>
+#ifdef AV1GPU_HAVE_AMF
+#include "amf_jpeg.h"
 #endif
-
 #include "ingest_api.h"
 #include "jpeg_reader.h"
 #include "kernels.hiph"
@@ -82,26 +83,26 @@ class Arena {
     if (p != MAP_FAILED) {
       madvise(p, cap_, MADV_HUGEPAGE);
       std::memset(p, 0, cap_);
-      if (hipHostRegister(p, cap_, hipHostRegisterPortable) == hipSuccess) {
+      if (AV1G_HIP_PROBE(hipErrorNotSupported, hipHostRegister(p, cap_, hipHostRegisterPortable)) == hipSuccess) {
         base_ = (uint8_t *)p;
         mapped_ = true;
         return true;
       }
-      hipGetLastError();
+      av1g_hip::last(__FILE__, __LINE__);
       munmap(p, cap_);
     }
 #endif
-    return hipHostMalloc((void **)&base_, cap_, hipHostMallocPortable) == hipSuccess;
+    return AV1G_HIP_CHECK(hipHostMalloc((void **)&base_, cap_, hipHostMallocPortable)) == hipSuccess;
   }
   ~Arena() {
 #ifndef _WIN32
     if (mapped_) {
-      hipHostUnregister(base_);
+      AV1G_HIP_CHECK(hipHostUnregister(base_));
       munmap(base_, cap_);
       return;
     }
 #endif
-    if (base_) hipHostFree(base_);
+    if (base_) AV1G_HIP_CHECK(hipHostFree(base_));
   }
   size_t cap() const { return cap_; }
   // Blocks until it fits (FIFO among waiters). Returns nullptr if closing or n > cap.
@@ -111,7 +112,7 @@ class Arena {
     std::unique_lock<std::mutex> lk(m_);
     if (!base_) {   // lazy arena: its first use (a worker thread)
       if (map_failed_) return nullptr;
-      hipSetDevice(device_);
+      AV1G_HIP_CHECK(hipSetDevice(device_));
       if (!map()) { map_failed_ = true; return nullptr; }
     }
     uint64_t ticket = next_ticket_++;
@@ -182,7 +183,7 @@ struct Item {
   size_t chunk_bytes = 0;
   int cls = 0;
   long long pixels = 0;
-  bool hw = false;              // route: nvJPEG hardware decode of `bits`
+  bool hw = false;
   std::vector<uint8_t> bits;    // the JPEG file (hardware route only)
 };
 
@@ -234,46 +235,20 @@ struct ingest_ctx {
   std::deque<std::unique_ptr<Item>> ready;
   std::deque<std::unique_ptr<Batch>> done;
   std::unordered_map<int64_t, std::unique_ptr<Batch>> held;
+  // A failed submission may still reference hdesc or coefficient chunks.
+  // Keep ownership until ingest_destroy drains the device.
+  std::vector<std::unique_ptr<Batch>> failed;
   bool batcher_finished = false;
   int inflight = 0;
   int64_t next_batch_id = 0;
   std::vector<ingest_fallback> fallbacks;
   std::string error;
 
-  // Hardware JPEG decoder (AMD rocJPEG VCN backend; used by the batcher thread only)
+  // Hardware JPEG decoder (AMD AMF backend; used by the batcher thread only)
   bool hw = false;
-  unsigned hw_engines = 0;
-  uint32_t hw_sub_mask = 0;
-  uint32_t hw_out_mask = 0;
-  uint32_t hw_min_w = 0, hw_max_w = 0, hw_min_h = 0, hw_max_h = 0;
-#ifdef AV1GPU_HAVE_ROCJPEG
-  RocJpegHandle rocj = nullptr;
-  std::vector<RocJpegStreamHandle> rocj_streams;
+#ifdef AV1GPU_HAVE_AMF
+  std::unique_ptr<AmfJpeg> amf;
 #endif
-  hipEvent_t hw_done = nullptr;   // recorded on hw_stream after hardware decode completes
-  size_t hw_slot_bytes = 0;
-  // Pre-allocated decoder (default): nvjpegDecodeBatchedPreAllocate for 1 image of up to
-  // hw_max_side x hw_max_side (4:4:4) and every call decodes exactly 1 image, so the state is never
-  // re-initialised and libnvcuvid never reallocates.  Otherwise it calls a synchronous cuMemFree
-  // (device-wide drain under the driver lock) about 1.5x per image whenever the image size or the
-  // batch size changes.  Images with a larger side take the CPU route.
-  bool hw_prealloc = false;
-  int hw_max_side = 0;
-  // Hardware-route output: nvJPEG writes from its own internal stream, so its destination must not
-  // be stream-ordered (cudaMallocAsync) memory of a batch stream.  Persistent cudaMalloc slots (1 by
-  // default, INGEST_HW_SLOTS=2 double-buffers), sized at create for the largest possible batch, used
-  // round-robin; a slot is reused only after the kernels that read it ran (event `free_ev`).
-  struct HwSlot {
-    uint8_t *buf = nullptr;
-    size_t cap = 0;
-    hipEvent_t free_ev = nullptr;
-    bool pending = false;
-  } hw_slots[2];
-  int hw_nslots = 1, hw_next = 0;
-  hipStream_t hw_stream = nullptr;  // every nvJPEG call is issued on this stream
-  std::vector<uint8_t *> hw_retired;  // outgrown slot buffers, freed at destroy
-  bool hw_legacy_out = false;        // experiment knob INGEST_HW_OUT=legacy: decode into batch scratch on s
-
   // stats
   int64_t n_hw = 0, n_hw_failed = 0;
   double hw_ms = 0, batcher_cpu = 0;
@@ -358,27 +333,6 @@ static bool hw_stream_clean(const std::vector<uint8_t> &b) {
   return false;
 }
 
-// One-component frame for the hardware route: sampling factors 1x1 in the SOF.  Its scans are non-interleaved, so
-// an MCU is one block whatever the factors are (T.81 A.2.2) and libjpeg-turbo ignores them; nvJPEG does not (#44):
-// with 2x2 it read the scan as 16x16 MCUs of four blocks (each block in the wrong place), with 2x1 and 1x2 it
-// reported success but wrote nothing (the planes kept what the output slot held).  The coded data means the same
-// with 1x1.
-static void hw_sof_gray_11(std::vector<uint8_t> &b) {
-  uint8_t *q = b.data() + 2, *end = b.data() + b.size();
-  for (;;) {
-    while (q + 1 < end && q[0] == 0xFF && q[1] == 0xFF) ++q;  // fill bytes
-    if (end - q < 4 || q[0] != 0xFF) return;
-    const uint8_t m = q[1];
-    const size_t len = ((size_t)q[2] << 8) | q[3];
-    if (len < 2 || q + 2 + len > end || m == 0xDA) return;
-    if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {  // SOFn: P Y X Nf, then C H/V Tq
-      if (len == 11 && q[9] == 1) q[11] = 0x11;
-      return;
-    }
-    q += 2 + len;
-  }
-}
-
 static void add_fallback(ingest_ctx *c, int index, int reason, int w, int h) {
   std::lock_guard<std::mutex> lk(c->m);
   c->fallbacks.push_back({index, reason, w, h});
@@ -407,6 +361,7 @@ static void worker_main(ingest_ctx *c) {
       }
       index = (int)c->next_job++;
       path = c->paths[index];
+      av1g_hip::batch = path;
       ++c->active_workers;
     }
     double t0 = thread_cpu_ms();
@@ -418,30 +373,14 @@ static void worker_main(ingest_ctx *c) {
     double t2 = t1, t2b = t1, t3 = t1;
     bool routed = false;
     if (ok && c->hw) {
-      // header only; baseline Huffman files supported by the AMD VCN rocJPEG decoder go to the hardware route
+      // header only; baseline Huffman files supported by the AMF MJPEG decoder go to the hardware route
       fb = reader.read(buf.data(), buf.size(), c->cfg.max_mp, false, true, item->info);
       reader.reset();
       const JpegInfo &in = item->info;
-      bool sub_ok = false;
-#ifdef AV1GPU_HAVE_ROCJPEG
-      int css = -1;
-      switch (in.sub) {
-        case INGEST_SUB_420: css = ROCJPEG_CSS_420; break;
-        case INGEST_SUB_444: css = ROCJPEG_CSS_444; break;
-        case INGEST_SUB_422: css = ROCJPEG_CSS_422; break;
-        case INGEST_SUB_440: css = ROCJPEG_CSS_440; break;
-        case INGEST_SUB_GRAY: css = ROCJPEG_CSS_400; break;
-        default: break;
-      }
-      sub_ok = css >= 0 && ((c->hw_sub_mask & (1u << css)) != 0);
-#endif
-      const bool dims_ok = (uint32_t)in.width >= c->hw_min_w && (uint32_t)in.width <= c->hw_max_w &&
-                           (uint32_t)in.height >= c->hw_min_h && (uint32_t)in.height <= c->hw_max_h;
-      const bool fits = dims_ok && (!c->hw_prealloc || (in.width <= c->hw_max_side && in.height <= c->hw_max_side));
-      if (!fb && fits && sub_ok && !in.progressive && !in.arithmetic && hw_stream_clean(buf)) {
+      const bool sub_ok = in.sub == INGEST_SUB_420 && in.ncomp == 3;
+      if (!fb && sub_ok && !in.progressive && !in.arithmetic && hw_stream_clean(buf)) {
         item->hw = true;
         item->bits.swap(buf);
-        if (in.ncomp == 1) hw_sof_gray_11(item->bits);
         routed = true;
       }
       if (fb) routed = true;  // fallback decided from the header
@@ -515,18 +454,31 @@ static void worker_main(ingest_ctx *c) {
 static bool hw_decode(ingest_ctx *c, Batch *b, const std::vector<int> &hw_items, const std::vector<int> &first_plane,
                       const std::vector<PlaneDesc> &planes, const std::vector<uint8_t *> &dst, hipStream_t hs);
 
+static void retain_failed_batch(ingest_ctx *c, std::unique_ptr<Batch> b) {
+  std::lock_guard<std::mutex> lk(c->m);
+  c->failed.push_back(std::move(b));
+  --c->inflight;
+  c->cv_inflight.notify_all();
+}
+
 static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
   {
     std::unique_lock<std::mutex> lk(c->m);
-    c->cv_inflight.wait(lk, [&] { return c->stopping || c->inflight < c->cfg.max_inflight; });
-    if (c->stopping) {
+    c->cv_inflight.wait(lk, [&] { return c->stopping || !c->error.empty() || c->inflight < c->cfg.max_inflight; });
+    if (c->stopping || !c->error.empty()) {
       for (auto &it : b->items)
         if (it->chunk) c->arena.release(it->chunk, it->chunk_bytes);
       return false;
     }
     ++c->inflight;
     b->id = c->next_batch_id++;
+    av1g_hip::batch = "ingest " + std::to_string(b->id);
   }
+  struct SubmissionGuard {
+    ingest_ctx *ctx;
+    std::unique_ptr<Batch> &batch;
+    ~SubmissionGuard() { if (batch) retain_failed_batch(ctx, std::move(batch)); }
+  } guard{c, b};
   const bool rotate = c->cfg.apply_orientation != 0;
   const bool act = c->cfg.activity != 0;
   const size_t A = (size_t)c->cfg.align;
@@ -537,14 +489,9 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
   std::vector<ActDesc> acts;
   std::vector<ActPixDesc> apix;
   std::vector<uint16_t> qts;
-  std::vector<long long> act_native;  // per plane: activity map offset in the native buffer, -1 = pool/none
   std::vector<int> first_plane(n, -1), hw_items;
-  std::vector<long long> slot_off;     // per plane: offset in the hardware output slot, -1 = not there
-  std::vector<int> apix_plane;         // per apix entry: its luma plane
   long long blk = 0, tiles = 0, act_elems = 0, apix_blocks = 0;
-  size_t nat = 0, pool = 0, hw_nat = 0;
-  const bool in_slot = c->hw && !c->hw_legacy_out;   // hw planes live in a slot ...
-  const bool copy_back = in_slot && c->cfg.keep_native;  // ... and are copied to scratch for keep_native
+  size_t nat = 0, pool = 0;
 
   // native planes: CPU-path (coefficient) images first so the IDCT kernel sees a contiguous,
   // blk0-sorted prefix of `planes`; hardware-decoded images after them (no coefficients).
@@ -566,20 +513,11 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
         p.nat_pitch = in.wb[k] * 8;
         p.nat_off = (long long)nat;
         const size_t pbytes = (size_t)p.nat_pitch * in.hb[k] * 8;
-        if (it.hw && in_slot) {
-          slot_off.push_back((long long)hw_nat);
-          hw_nat = align_up(hw_nat + pbytes, 256);
-          if (copy_back) nat = align_up(nat + pbytes, 256);  // reported native copy in scratch
-          else p.nat_off = -1;                              // rebased to the slot below
-        } else {
-          slot_off.push_back(-1);
-          nat = align_up(nat + pbytes, 256);
-        }
+        nat = align_up(nat + pbytes, 256);
         if (!it.hw) blk += (long long)in.wb[k] * in.hb[k];
         it.meta.nat_off[k] = c->cfg.keep_native ? p.nat_off : -1;
         it.meta.nat_pitch[k] = p.nat_pitch;
         planes.push_back(p);
-        act_native.push_back(-1);
       }
     }
     if (pass == 0) n_coef_planes = (int)planes.size();
@@ -657,7 +595,7 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
       m.act_off = (long long)pool;
       pool = align_up(pool + bytes, 256);
       PlaneDesc &py = planes[fp];
-      long long target;          // pool-relative, or native-relative when act_native >= 0
+      long long target;
       int target_pitch;
       // luma native block grid == output grid when Y is full-res and not rotated
       bool direct = !orient && in.h[0] == in.hmax && in.v[0] == in.vmax && py.wb == m.act_w && py.hb == m.act_h;
@@ -667,8 +605,7 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
       } else {
         ActDesc d{};
         d.src_off = (long long)nat;
-        act_native[fp] = (long long)nat;
-        target = -1;
+        target = (long long)nat;
         target_pitch = py.wb;
         nat = align_up(nat + (size_t)py.wb * py.hb * 16, 256);
         d.dst_off = m.act_off;
@@ -687,12 +624,14 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
       }
       if (!it.hw) {
         py.has_act = 1;
-        py.act_off = target;  // fixed up below when native-resident
+        py.act_off = target;
+        py.act_in_native = !direct;
         py.act_pitch = target_pitch;
       } else {
         ActPixDesc a{};
         a.nat_off = py.nat_off;
         a.act_off = target;
+        a.act_in_native = !direct;
         a.blk0 = apix_blocks;
         a.wb = py.wb;
         a.hb = py.hb;
@@ -703,7 +642,6 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
         a.qt = py.qt;
         apix_blocks += (long long)py.wb * py.hb;
         apix.push_back(a);
-        apix_plane.push_back(fp);
       }
     }
     m.quality = in.quality;
@@ -726,53 +664,18 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
 
   hipStream_t s = c->streams[b->id % c->streams.size()];
   b->stream = s;
-  CK(hipEventCreate(&b->ev0));
-  CK(hipEventCreate(&b->ev1));
-  CK(hipEventCreate(&b->evh0));
-  CK(hipEventCreate(&b->evh1));
-  CK(hipEventCreateWithFlags(&b->ev2, hipEventBlockingSync));  // consumer sleeps instead of spinning
-  CK(hipMallocAsync((void **)&b->d_scratch, b->scratch_bytes, s));
-  CK(hipMallocAsync((void **)&b->d_pool, b->pool_bytes, s));
+  CK(AV1G_HIP_CHECK(hipEventCreate(&b->ev0)));
+  CK(AV1G_HIP_CHECK(hipEventCreate(&b->ev1)));
+  CK(AV1G_HIP_CHECK(hipEventCreate(&b->evh0)));
+  CK(AV1G_HIP_CHECK(hipEventCreate(&b->evh1)));
+  CK(AV1G_HIP_CHECK(hipEventCreateWithFlags(&b->ev2, hipEventBlockingSync)));  // consumer sleeps instead of spinning
+  CK(AV1G_HIP_CHECK(av1g_hip::allocate((void **)&b->d_scratch, b->scratch_bytes, s)));
+  CK(AV1G_HIP_CHECK(av1g_hip::allocate((void **)&b->d_pool, b->pool_bytes, s)));
   b->d_native = b->d_scratch + nat_base;
   {
     std::lock_guard<std::mutex> lk(c->m);
     c->device_bytes += b->scratch_bytes + b->pool_bytes;
     c->device_peak = std::max(c->device_peak, c->device_bytes);
-  }
-  // hardware route: acquire an output slot (waits until the kernels that read it last are done)
-  ingest_ctx::HwSlot *slot = nullptr;
-  if (!hw_items.empty() && in_slot) {
-    slot = &c->hw_slots[c->hw_next];
-    c->hw_next = (c->hw_next + 1) % c->hw_nslots;
-    if (slot->pending) CK(hipEventSynchronize(slot->free_ev));
-    slot->pending = false;
-    if (slot->cap < hw_nat) {
-      // Only if batch_pixels / INGEST_HW_MAX_SIDE were exceeded (slots are sized for both at
-      // create).  The old buffer is retired, not freed: cudaFree would synchronise the device.
-      const size_t old_cap = slot->cap;
-      if (slot->buf) c->hw_retired.push_back(slot->buf);
-      slot->cap = align_up(std::max<size_t>(hw_nat + hw_nat / 4, 64u << 20), 1 << 20);
-      CK(hipMalloc((void **)&slot->buf, slot->cap));
-      std::lock_guard<std::mutex> lk(c->m);
-      c->hw_slot_bytes = 0;
-      for (int k2 = 0; k2 < c->hw_nslots; ++k2) c->hw_slot_bytes += c->hw_slots[k2].cap;
-      c->device_bytes += slot->cap - old_cap;
-      c->device_peak = std::max(c->device_peak, c->device_bytes);
-    }
-    if (!copy_back) {
-      const long long base = (long long)(slot->buf - b->d_native);
-      for (size_t k = 0; k < planes.size(); ++k)
-        if (slot_off[k] >= 0) planes[k].nat_off = base + slot_off[k];
-    }
-  }
-  // activity maps living in the native buffer are addressed relative to the pool base
-  const long long rebase = (long long)(b->d_native - b->d_pool);
-  for (size_t k = 0; k < planes.size(); ++k)
-    if (act_native[k] >= 0 && planes[k].has_act) planes[k].act_off = rebase + act_native[k];
-  for (size_t j = 0; j < apix.size(); ++j) {
-    const int pl = apix_plane[j];
-    apix[j].nat_off = planes[pl].nat_off;  // after the slot rebase
-    if (apix[j].act_off < 0) apix[j].act_off = rebase + act_native[pl];
   }
   // Descriptors are staged from pageable memory owned by the batch (not the pinned arena: the
   // batcher must never wait on the arena, workers waiting for arena space depend on it).
@@ -784,19 +687,18 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
   std::memcpy(hdesc + o_apix, apix.data(), apix.size() * sizeof(ActPixDesc));
   std::memcpy(hdesc + o_qt, qts.data(), qts.size() * 2);
 
-  CK(hipEventRecord(b->ev0, s));
+  CK(AV1G_HIP_CHECK(hipEventRecord(b->ev0, s)));
   uint8_t *d_desc = b->d_scratch + desc_base;
-  CK(hipMemcpyAsync(d_desc, hdesc, desc_bytes, hipMemcpyHostToDevice, s));
+  CK(AV1G_HIP_CHECK(hipMemcpyAsync(d_desc, hdesc, desc_bytes, hipMemcpyHostToDevice, s)));
   size_t coff = 0;
-  auto *hf = new HostFree{&c->arena, {}};
+  std::unique_ptr<HostFree> hf(new HostFree{&c->arena, {}});
   for (auto &it : b->items) {
     if (it->hw) continue;
-    CK(hipMemcpyAsync(b->d_scratch + coff, it->chunk, it->chunk_bytes, hipMemcpyHostToDevice, s));
+    CK(AV1G_HIP_CHECK(hipMemcpyAsync(b->d_scratch + coff, it->chunk, it->chunk_bytes, hipMemcpyHostToDevice, s)));
     coff += it->chunk_bytes;
     hf->chunks.emplace_back(it->chunk, it->chunk_bytes);
-    it->chunk = nullptr;
   }
-  CK(hipEventRecord(b->ev1, s));
+  CK(AV1G_HIP_CHECK(hipEventRecord(b->ev1, s)));
   const PlaneDesc *d_planes = reinterpret_cast<const PlaneDesc *>(d_desc);
   const OutDesc *d_outs = reinterpret_cast<const OutDesc *>(d_desc + o_out);
   const ActDesc *d_acts = reinterpret_cast<const ActDesc *>(d_desc + o_act);
@@ -804,45 +706,39 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
   const uint16_t *d_qt = reinterpret_cast<const uint16_t *>(d_desc + o_qt);
   launch_idct(reinterpret_cast<const short *>(b->d_scratch), blk, d_planes, n_coef_planes, d_qt, b->d_native,
               b->d_pool, s);
-  CK(hipEventRecord(b->evh0, s));
+  CK(AV1G_HIP_CHECK(hipEventRecord(b->evh0, s)));
   if (!hw_items.empty()) {
-    std::vector<uint8_t *> dst(planes.size(), nullptr);  // where nvJPEG writes each hw plane
+    std::vector<uint8_t *> dst(planes.size(), nullptr);  // native output plane addresses
     for (size_t k = 0; k < planes.size(); ++k)
-      dst[k] = slot ? (slot_off[k] >= 0 ? slot->buf + slot_off[k] : nullptr) : b->d_native + planes[k].nat_off;
-    if (!hw_decode(c, b.get(), hw_items, first_plane, planes, dst, slot ? c->hw_stream : s)) return false;
-    if (slot) {
-      // join: the batch stream waits for everything issued on the hardware stream
-      CK(hipEventRecord(c->hw_done, c->hw_stream));
-      CK(hipStreamWaitEvent(s, c->hw_done, 0));
-      if (copy_back)
-        for (size_t k = 0; k < planes.size(); ++k)
-          if (slot_off[k] >= 0)
-            CK(hipMemcpyAsync(b->d_native + planes[k].nat_off, slot->buf + slot_off[k],
-                               (size_t)planes[k].nat_pitch * planes[k].hb * 8, hipMemcpyDeviceToDevice, s));
-    }
+      dst[k] = b->d_native + planes[k].nat_off;
+    if (!hw_decode(c, b.get(), hw_items, first_plane, planes, dst, s)) return false;
   }
-  CK(hipEventRecord(b->evh1, s));
+  CK(AV1G_HIP_CHECK(hipEventRecord(b->evh1, s)));
   launch_act_pixels(d_apix, (int)apix.size(), apix_blocks, d_qt, b->d_native, b->d_pool, s);
   launch_finalize(d_outs, (int)outs.size(), tiles, d_planes, b->d_native, b->d_pool, s);
   launch_act_remap(d_acts, (int)acts.size(), act_elems, b->d_native, b->d_pool, s);
-  CK(hipGetLastError());
-  if (slot) {  // the slot may be overwritten once the kernels above have read it
-    CK(hipEventRecord(slot->free_ev, s));
-    slot->pending = true;
+  CK(av1g_hip::last(__FILE__, __LINE__));
+  CK(AV1G_HIP_CHECK(hipEventRecord(b->ev2, s)));
+  if (!hf->chunks.empty()) {
+    HostFree *payload = hf.release();
+    const auto status = AV1G_HIP_CHECK(hipLaunchHostFunc(s, host_free_cb, payload));
+    if (status != hipSuccess) {
+      delete payload;  // the batch still owns every chunk
+      CK(status);
+    }
+    for (auto &it : b->items) it->chunk = nullptr;
   }
-  CK(hipEventRecord(b->ev2, s));
-  CK(hipLaunchHostFunc(s, host_free_cb, hf));
   for (auto &it : b->items) {  // bitstreams are no longer needed once the stream got this far
     if (it->hw) std::vector<uint8_t>().swap(it->bits);
   }
-  if (!c->cfg.keep_native) {
-    CK(hipFreeAsync(b->d_scratch, s));
+  if (!c->cfg.keep_native && !av1g_hip::workspaceActive()) {
+    CK(AV1G_HIP_CHECK(av1g_hip::retire(b->d_scratch, s)));
     b->scratch_freed = true;
     b->d_native = nullptr;
     std::lock_guard<std::mutex> lk(c->m);
     c->device_bytes -= b->scratch_bytes;
   }
-  b->n_hw = (int)hw_items.size();
+  b->n_hw = (int)std::count_if(b->metas.begin(), b->metas.end(), [](const ingest_image &m) { return m.decoder_used == 1; });
   {
     std::lock_guard<std::mutex> lk(c->m);
     ++c->n_batches;
@@ -855,8 +751,8 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
   return true;
 }
 
-#ifdef AV1GPU_HAVE_ROCJPEG
-// Rescue a single image that rocJPEG rejected: decode coefficients on CPU via libjpeg-turbo and run the GPU IDCT
+#ifdef AV1GPU_HAVE_AMF
+// Rescue a single image that AMF rejected: decode coefficients on CPU via libjpeg-turbo and run the GPU IDCT
 // kernel directly into the hardware destination planes on stream `hs`.
 static bool hw_rescue_cpu(ingest_ctx *c, Item &it, int fp, const std::vector<PlaneDesc> &planes,
                           const std::vector<uint8_t *> &dst, hipStream_t hs) {
@@ -888,105 +784,59 @@ static bool hw_rescue_cpu(ingest_ctx *c, Item &it, int fp, const std::vector<Pla
   const size_t pbytes = align_up(rp.size() * sizeof(PlaneDesc), 256);
   const size_t qbytes = align_up(rqt.size() * 2, 256);
   uint8_t *d_tmp = nullptr;
-  if (hipMallocAsync((void **)&d_tmp, cbytes + pbytes + qbytes, hs) != hipSuccess) return false;
-  bool ok = hipMemcpyAsync(d_tmp, hcoef.data(), (size_t)blk * 128, hipMemcpyHostToDevice, hs) == hipSuccess &&
-            hipMemcpyAsync(d_tmp + cbytes, rp.data(), rp.size() * sizeof(PlaneDesc), hipMemcpyHostToDevice, hs) == hipSuccess &&
-            hipMemcpyAsync(d_tmp + cbytes + pbytes, rqt.data(), rqt.size() * 2, hipMemcpyHostToDevice, hs) == hipSuccess;
-  if (ok) {
+  if (AV1G_HIP_CHECK(av1g_hip::allocate((void **)&d_tmp, cbytes + pbytes + qbytes, hs)) != hipSuccess) return false;
+  hipError_t err = AV1G_HIP_CHECK(hipMemcpyAsync(d_tmp, hcoef.data(), (size_t)blk * 128, hipMemcpyHostToDevice, hs));
+  if (err == hipSuccess) err = AV1G_HIP_CHECK(hipMemcpyAsync(d_tmp + cbytes, rp.data(), rp.size() * sizeof(PlaneDesc), hipMemcpyHostToDevice, hs));
+  if (err == hipSuccess) err = AV1G_HIP_CHECK(hipMemcpyAsync(d_tmp + cbytes + pbytes, rqt.data(), rqt.size() * 2, hipMemcpyHostToDevice, hs));
+  if (err == hipSuccess) {
     launch_idct(reinterpret_cast<const short *>(d_tmp), blk, reinterpret_cast<const PlaneDesc *>(d_tmp + cbytes),
                 (int)rp.size(), reinterpret_cast<const uint16_t *>(d_tmp + cbytes + pbytes), dst[fp], nullptr, hs);
-    ok = hipGetLastError() == hipSuccess;
+    err = av1g_hip::last(__FILE__, __LINE__);
   }
-  (void)hipFreeAsync(d_tmp, hs);
-  if (ok) ok = hipStreamSynchronize(hs) == hipSuccess;
-  return ok;
+  const hipError_t freed = AV1G_HIP_CHECK(av1g_hip::retire(d_tmp, hs));
+  const hipError_t drained = AV1G_HIP_CHECK(av1g_hip::synchronize(hs));
+  if (err == hipSuccess) err = freed != hipSuccess ? freed : drained;
+  if (err != hipSuccess) fprintf(stderr, "JPEG IDCT upload: HIP %d (%s)\n", (int)err, hipGetErrorString(err));
+  return err == hipSuccess;
 }
 
 static bool hw_decode(ingest_ctx *c, Batch *b, const std::vector<int> &hw_items, const std::vector<int> &first_plane,
                       const std::vector<PlaneDesc> &planes, const std::vector<uint8_t *> &dst, hipStream_t hs) {
-  const int chunk_max = std::max(1, c->cfg.hw_batch);
-  if ((int)c->rocj_streams.size() < chunk_max) {
-    const size_t old_n = c->rocj_streams.size();
-    c->rocj_streams.resize((size_t)chunk_max, nullptr);
-    for (size_t k = old_n; k < (size_t)chunk_max; ++k) {
-      if (rocJpegStreamCreate(&c->rocj_streams[k]) != ROCJPEG_STATUS_SUCCESS) {
-        set_error(c, "rocJpegStreamCreate failed");
+  for (int idx : hw_items) {
+    Item &it = *b->items[idx];
+    const int fp = first_plane[idx], width = it.info.width, height = it.info.height;
+    std::vector<uint8_t> decoded[3];
+    if (!c->amf->decode(it.bits.data(), it.bits.size(), width, height, decoded)) {
+      ++c->n_hw_failed;
+      it.meta.decoder_used = b->metas[idx].decoder_used = 0;
+      if (!hw_rescue_cpu(c, it, fp, planes, dst, hs)) {
+        set_error(c, "AMF JPEG decode and CPU rescue failed");
         return false;
       }
+      continue;
     }
-  }
-  std::vector<RocJpegDecodeParams> params((size_t)chunk_max);
-  std::vector<RocJpegImage> imgs((size_t)chunk_max);
-  std::vector<int> active_idx;
-  active_idx.reserve((size_t)chunk_max);
-
-  for (size_t off = 0; off < hw_items.size(); off += (size_t)chunk_max) {
-    const int cnt = (int)std::min<size_t>((size_t)chunk_max, hw_items.size() - off);
-    active_idx.clear();
-    for (int k = 0; k < cnt; ++k) {
-      const int idx = hw_items[off + (size_t)k];
-      Item &it = *b->items[(size_t)idx];
-      const int fp = first_plane[(size_t)idx];
-      const int m = (int)active_idx.size();
-      if (rocJpegStreamParse(it.bits.data(), it.bits.size(), c->rocj_streams[(size_t)m]) != ROCJPEG_STATUS_SUCCESS) {
-        ++c->n_hw_failed;
-        it.meta.decoder_used = 0;
-        b->metas[(size_t)idx].decoder_used = 0;
-        if (!hw_rescue_cpu(c, it, fp, planes, dst, hs)) {
-          set_error(c, "rocJPEG parse failed and CPU rescue failed");
-          return false;
-        }
-        continue;
-      }
-      RocJpegDecodeParams dp{};
-      dp.output_format = (it.info.ncomp == 1 && (c->hw_out_mask & (1u << ROCJPEG_OUTPUT_Y)))
-                             ? ROCJPEG_OUTPUT_Y
-                             : ROCJPEG_OUTPUT_YUV_PLANAR;
-      RocJpegImage im{};
-      for (int p = 0; p < it.info.ncomp; ++p) {
-        im.channel[p] = dst[(size_t)(fp + p)];
-        im.pitch[p] = (uint32_t)planes[(size_t)(fp + p)].nat_pitch;
-      }
-      params[(size_t)m] = dp;
-      imgs[(size_t)m] = im;
-      active_idx.push_back(idx);
+    hipError_t err = hipSuccess;
+    for (int k = 0; k < 3 && err == hipSuccess; ++k) {
+      const int w = planes[fp+k].nat_pitch, h = planes[fp+k].hb * 8;
+      if (decoded[k].size() != size_t(w) * h) { set_error(c, "AMF plane dimensions mismatch"); return false; }
+      err = AV1G_HIP_CHECK(hipMemcpy2DAsync(dst[fp+k], planes[fp+k].nat_pitch,
+          decoded[k].data(), w, w, h, hipMemcpyHostToDevice, hs));
     }
-    const int n_act = (int)active_idx.size();
-    if (!n_act) continue;
-    RocJpegStatus st = (n_act == 1)
-                           ? rocJpegDecode(c->rocj, c->rocj_streams[0], &params[0], &imgs[0])
-                           : rocJpegDecodeBatched(c->rocj, c->rocj_streams.data(), n_act, params.data(), imgs.data());
-    if (st != ROCJPEG_STATUS_SUCCESS) {
-      // Retry individually so one malformed JPEG does not fail the whole batch; rescue any failures on CPU.
-      for (int m = 0; m < n_act; ++m) {
-        const int idx = active_idx[(size_t)m];
-        Item &it = *b->items[(size_t)idx];
-        const int fp = first_plane[(size_t)idx];
-        if (n_act == 1 || rocJpegDecode(c->rocj, c->rocj_streams[(size_t)m], &params[(size_t)m], &imgs[(size_t)m]) !=
-                              ROCJPEG_STATUS_SUCCESS) {
-          ++c->n_hw_failed;
-          it.meta.decoder_used = 0;
-          b->metas[(size_t)idx].decoder_used = 0;
-          if (!hw_rescue_cpu(c, it, fp, planes, dst, hs)) {
-            set_error(c, std::string("rocJPEG decode failed (") + rocJpegGetErrorName(st) + ") and CPU rescue failed");
-            return false;
-          }
-        }
-      }
-    }
+    const auto drained = AV1G_HIP_CHECK(av1g_hip::synchronize(hs));
+    if (err != hipSuccess || drained != hipSuccess) { set_error(c, "AMF plane upload failed"); return false; }
   }
   return true;
 }
 #else
 static bool hw_decode(ingest_ctx *c, Batch *, const std::vector<int> &, const std::vector<int> &,
                       const std::vector<PlaneDesc> &, const std::vector<uint8_t *> &, hipStream_t) {
-  set_error(c, "hardware JPEG decode is not enabled in this build (rocJPEG not found)");
+  set_error(c, "hardware JPEG decode is not enabled in this build (AMF not configured)");
   return false;
 }
 #endif
 
 static void batcher_main(ingest_ctx *c) {
-  hipSetDevice(c->cfg.device);
+  AV1G_HIP_CHECK(hipSetDevice(c->cfg.device));
   const double cpu0 = thread_cpu_ms();
   std::unique_ptr<Batch> open[3];
   auto limit_hit = [&](const Batch &b, const Item &it) {
@@ -1093,93 +943,39 @@ ingest_ctx *ingest_create(const ingest_config *cfg, char *err, int errlen) {
   k.max_batch_images = std::max(1, k.max_batch_images);
   // Blocking sync so waits (ours and nvJPEG's) sleep instead of spinning a core; only possible
   // before the primary context is active, otherwise ignored.
-  hipSetDeviceFlags(hipDeviceScheduleBlockingSync);
-  hipGetLastError();
-  if (hipSetDevice(k.device) != hipSuccess) return fail("hipSetDevice failed");
-  if (hipFree(nullptr) != hipSuccess) return fail("HIP context creation failed (GPU full?)");
+  AV1G_HIP_PROBE(hipErrorSetOnActiveProcess, hipSetDeviceFlags(hipDeviceScheduleBlockingSync));
+  av1g_hip::last(__FILE__, __LINE__);
+  if (AV1G_HIP_CHECK(hipSetDevice(k.device)) != hipSuccess) return fail("hipSetDevice failed");
+  if (AV1G_HIP_CHECK(hipFree(nullptr)) != hipSuccess) return fail("HIP context creation failed (GPU full?)");
   if (kernels_warmup() != hipSuccess) return fail("loading the ingest kernels failed");
   // Highest stream priority for all ingest work: its kernels are tiny (~0.03 ms/MP) but gate the
   // pipeline, so they should not queue behind a co-running encoder's long kernels.
   // INGEST_STREAM_PRIORITY=0 disables (diagnostic).
   {
     int least = 0, greatest = 0;
-    hipDeviceGetStreamPriorityRange(&least, &greatest);
+    AV1G_HIP_CHECK(hipDeviceGetStreamPriorityRange(&least, &greatest));
     const char *sp = getenv("INGEST_STREAM_PRIORITY");
     c->stream_prio = (sp && atoi(sp) == 0) ? least : greatest;
   }
-#ifdef AV1GPU_HAVE_ROCJPEG
+#ifdef AV1GPU_HAVE_AMF
   if (k.decoder == 0) {
-    RocJpegHandle h = nullptr;
-    if (rocJpegCreate(ROCJPEG_BACKEND_HARDWARE, k.device, &h) == ROCJPEG_STATUS_SUCCESS && h) {
-      RocJpegDecodeCaps caps{};
-      if (rocJpegGetDecoderCaps(h, &caps) == ROCJPEG_STATUS_SUCCESS && caps.is_supported &&
-          (caps.output_format_mask & (1u << ROCJPEG_OUTPUT_YUV_PLANAR)) &&
-          (caps.coding_process_mask & (1u << ROCJPEG_CODING_PROCESS_BASELINE)) && caps.subsampling_mask) {
-        c->rocj = h;
-        c->hw = true;
-        c->hw_engines = std::max(1u, caps.num_jpeg_cores);
-        c->hw_sub_mask = caps.subsampling_mask;
-        c->hw_out_mask = caps.output_format_mask;
-        c->hw_min_w = caps.min_width;
-        c->hw_max_w = caps.max_width;
-        c->hw_min_h = caps.min_height;
-        c->hw_max_h = caps.max_height;
-        const char *ho = getenv("INGEST_HW_OUT");
-        c->hw_legacy_out = ho && std::strcmp(ho, "legacy") == 0;
-        const char *ns = getenv("INGEST_HW_SLOTS");
-        c->hw_nslots = (ns && atoi(ns) >= 2) ? 2 : 1;
-        const size_t init_cap = align_up(std::max<size_t>((size_t)k.batch_pixels * 3, 64u << 20), 1 << 20);
-        bool hw_ok = hipStreamCreateWithPriority(&c->hw_stream, hipStreamNonBlocking, c->stream_prio) == hipSuccess &&
-                     hipEventCreateWithFlags(&c->hw_done, hipEventDisableTiming) == hipSuccess;
-        if (hw_ok && !c->hw_legacy_out) {
-          for (int si = 0; si < c->hw_nslots && hw_ok; ++si) {
-            hw_ok = hipEventCreateWithFlags(&c->hw_slots[si].free_ev, hipEventDisableTiming) == hipSuccess &&
-                    hipMalloc((void **)&c->hw_slots[si].buf, init_cap) == hipSuccess;
-            if (hw_ok) {
-              c->hw_slots[si].cap = init_cap;
-              c->hw_slot_bytes += init_cap;
-              c->device_bytes += init_cap;
-              c->device_peak = std::max(c->device_peak, c->device_bytes);
-            }
-          }
-        }
-        const int n_sh = std::max(1, k.hw_batch);
-        if (hw_ok) {
-          c->rocj_streams.resize((size_t)n_sh, nullptr);
-          for (int si = 0; si < n_sh && hw_ok; ++si)
-            hw_ok = rocJpegStreamCreate(&c->rocj_streams[(size_t)si]) == ROCJPEG_STATUS_SUCCESS;
-        }
-        if (!hw_ok) {
-          for (auto sh : c->rocj_streams)
-            if (sh) (void)rocJpegStreamDestroy(sh);
-          c->rocj_streams.clear();
-          for (auto &sl : c->hw_slots) {
-            if (sl.free_ev) (void)hipEventDestroy(sl.free_ev);
-            if (sl.buf) (void)hipFree(sl.buf);
-            sl = {};
-          }
-          if (c->hw_done) { (void)hipEventDestroy(c->hw_done); c->hw_done = nullptr; }
-          if (c->hw_stream) { (void)hipStreamDestroy(c->hw_stream); c->hw_stream = nullptr; }
-          (void)rocJpegDestroy(c->rocj);
-          c->rocj = nullptr;
-          c->hw = false;
-          c->hw_engines = 0;
-        }
-      } else {
-        (void)rocJpegDestroy(h);
-      }
+    hipDeviceProp_t props{};
+    auto amf = std::make_unique<AmfJpeg>();
+    if (hipGetDeviceProperties(&props, k.device) == hipSuccess && amf->open(props.luid)) {
+      c->amf = std::move(amf);
+      c->hw = true;
     }
   }
 #endif
   hipMemPool_t mp;
-  if (hipDeviceGetDefaultMemPool(&mp, k.device) == hipSuccess) {
+  if (!av1g_hip::workspaceActive() && AV1G_HIP_PROBE(hipErrorNotSupported, hipDeviceGetDefaultMemPool(&mp, k.device)) == hipSuccess) {
     uint64_t thr = 1ull << 30;
-    hipMemPoolSetAttribute(mp, hipMemPoolAttrReleaseThreshold, &thr);
+    AV1G_HIP_CHECK(hipMemPoolSetAttribute(mp, hipMemPoolAttrReleaseThreshold, &thr));
   }
   if (!c->arena.init((size_t)k.pinned_bytes, k.lazy_arena != 0, k.device)) return fail("hipHostMalloc of the pinned arena failed");
   for (int i = 0; i < k.max_inflight + 1; ++i) {
     hipStream_t s;
-    if (hipStreamCreateWithPriority(&s, hipStreamNonBlocking, c->stream_prio) != hipSuccess)
+    if (AV1G_HIP_CHECK(hipStreamCreateWithPriority(&s, hipStreamNonBlocking, c->stream_prio)) != hipSuccess)
       return fail("stream create failed");
     c->streams.push_back(s);
   }
@@ -1205,26 +1001,43 @@ void ingest_finish_submit(ingest_ctx *c) {
 }
 
 int ingest_next_batch(ingest_ctx *c, ingest_batch *out, int timeout_ms) {
-  hipSetDevice(c->cfg.device);
+  AV1G_HIP_CHECK(hipSetDevice(c->cfg.device));
   std::unique_ptr<Batch> b;
   {
     std::unique_lock<std::mutex> lk(c->m);
-    auto pred = [&] { return !c->error.empty() || !c->done.empty() || c->batcher_finished; };
+    auto pred = [&] { return c->stopping || !c->error.empty() || !c->done.empty() || c->batcher_finished; };
     if (timeout_ms < 0) c->cv_done.wait(lk, pred);
     else if (!c->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), pred)) return -1;
+    if (c->stopping) return 0;
     if (!c->error.empty()) return -2;
     if (c->done.empty()) return 0;
     b = std::move(c->done.front());
     c->done.pop_front();
   }
-  if (hipEventSynchronize(b->ev2) != hipSuccess) {
+  av1g_hip::batch = "ingest " + std::to_string(b->id);
+  if (const auto err = AV1G_HIP_CHECK(hipEventSynchronize(b->ev2))) {
+    fprintf(stderr, "JPEG ingest batch %llu: HIP %d (%s)\n", (unsigned long long)b->id, (int)err, hipGetErrorString(err));
     set_error(c, "kernel failure");
+    retain_failed_batch(c, std::move(b));
     return -2;
   }
+  // ev2 covers the last access to decoded scratch. No encoder receives
+  // the native planes in this mode, so no further stream fence is needed.
+  if (!c->cfg.keep_native && av1g_hip::workspaceActive()) {
+    if (AV1G_HIP_CHECK(av1g_hip::releaseCompleted(b->d_scratch)) != hipSuccess) {
+      set_error(c, "invalid ingest scratch ownership");
+      retain_failed_batch(c, std::move(b));
+      return -2;
+    }
+    b->scratch_freed = true;
+    b->d_native = nullptr;
+    std::lock_guard<std::mutex> lk(c->m);
+    c->device_bytes -= b->scratch_bytes;
+  }
   float h2d = 0, gpu = 0, hwt = 0;
-  hipEventElapsedTime(&h2d, b->ev0, b->ev1);
-  hipEventElapsedTime(&gpu, b->ev1, b->ev2);
-  hipEventElapsedTime(&hwt, b->evh0, b->evh1);
+  AV1G_HIP_CHECK(hipEventElapsedTime(&h2d, b->ev0, b->ev1));
+  AV1G_HIP_CHECK(hipEventElapsedTime(&gpu, b->ev1, b->ev2));
+  AV1G_HIP_CHECK(hipEventElapsedTime(&hwt, b->evh0, b->evh1));
   std::memset(out, 0, sizeof(*out));
   out->batch_id = b->id;
   out->n_images = (int32_t)b->metas.size();
@@ -1250,7 +1063,12 @@ int ingest_next_batch(ingest_ctx *c, ingest_batch *out, int timeout_ms) {
 }
 
 void ingest_release_batch(ingest_ctx *c, int64_t batch_id, void *stream) {
-  hipSetDevice(c->cfg.device);
+  struct RestoreLabel {
+    std::string saved;
+    ~RestoreLabel() { av1g_hip::batch.swap(saved); }
+  } previous{std::move(av1g_hip::batch)};
+  av1g_hip::batch = "release ingest " + std::to_string(batch_id);
+  AV1G_HIP_CHECK(hipSetDevice(c->cfg.device));
   std::unique_ptr<Batch> b;
   {
     std::lock_guard<std::mutex> lk(c->m);
@@ -1261,16 +1079,16 @@ void ingest_release_batch(ingest_ctx *c, int64_t batch_id, void *stream) {
   }
   hipStream_t s = stream ? (hipStream_t)stream : b->stream;
   size_t freed = b->pool_bytes;
-  hipFreeAsync(b->d_pool, s);
+  AV1G_HIP_CHECK(av1g_hip::retire(b->d_pool, s));
   if (!b->scratch_freed) {
-    hipFreeAsync(b->d_scratch, s);
+    AV1G_HIP_CHECK(av1g_hip::retire(b->d_scratch, s));
     freed += b->scratch_bytes;
   }
-  hipEventDestroy(b->ev0);
-  hipEventDestroy(b->ev1);
-  hipEventDestroy(b->ev2);
-  hipEventDestroy(b->evh0);
-  hipEventDestroy(b->evh1);
+  AV1G_HIP_CHECK(hipEventDestroy(b->ev0));
+  AV1G_HIP_CHECK(hipEventDestroy(b->ev1));
+  AV1G_HIP_CHECK(hipEventDestroy(b->ev2));
+  AV1G_HIP_CHECK(hipEventDestroy(b->evh0));
+  AV1G_HIP_CHECK(hipEventDestroy(b->evh1));
   std::lock_guard<std::mutex> lk(c->m);
   c->device_bytes -= freed;
   --c->inflight;
@@ -1307,7 +1125,7 @@ void ingest_get_stats(ingest_ctx *c, ingest_stats *o) {
   o->hw_ms = c->hw_ms;
   o->batcher_cpu_ms = c->batcher_cpu;
   o->hw_available = c->hw ? 1 : 0;
-  o->hw_engines = (int32_t)c->hw_engines;
+  o->hw_engines = 0;  // AMF does not report the engine count
 }
 
 int ingest_last_error(ingest_ctx *c, char *buf, int len) {
@@ -1316,7 +1134,7 @@ int ingest_last_error(ingest_ctx *c, char *buf, int len) {
   return (int)c->error.size();
 }
 
-void ingest_destroy(ingest_ctx *c) {
+void ingest_request_stop(ingest_ctx *c) {
   if (!c) return;
   {
     std::lock_guard<std::mutex> lk(c->m);
@@ -1327,31 +1145,32 @@ void ingest_destroy(ingest_ctx *c) {
     c->cv_done.notify_all();
   }
   c->arena.close();
+}
+
+void ingest_destroy(ingest_ctx *c) {
+  if (!c) return;
+  ingest_request_stop(c);
   for (auto &t : c->workers) t.join();
   if (c->batcher.joinable()) c->batcher.join();
-  hipSetDevice(c->cfg.device);
-  hipDeviceSynchronize();
-  for (auto &kv : c->held) {
-    hipFree(kv.second->d_pool);
-    if (!kv.second->scratch_freed) hipFree(kv.second->d_scratch);
+  auto drained = AV1G_HIP_CHECK(hipSetDevice(c->cfg.device));
+  if (drained == hipSuccess) drained = AV1G_HIP_CHECK(hipDeviceSynchronize());
+  if (drained != hipSuccess) {
+    // Workers have stopped, but a failed recon may still be reading held batches.
+    fprintf(stderr, "ingest teardown: HIP %d, completion unknown; retaining context until device teardown\n", (int)drained);
+    return;
   }
-  for (auto &b : c->done) {
-    hipFree(b->d_pool);
-    if (!b->scratch_freed) hipFree(b->d_scratch);
-  }
-  for (auto s : c->streams) hipStreamDestroy(s);
-  if (c->hw_done) hipEventDestroy(c->hw_done);
-  for (auto &sl : c->hw_slots) {
-    if (sl.free_ev) hipEventDestroy(sl.free_ev);
-    if (sl.buf) hipFree(sl.buf);
-  }
-  for (auto *p : c->hw_retired) hipFree(p);
-  if (c->hw_stream) hipStreamDestroy(c->hw_stream);
-#ifdef AV1GPU_HAVE_ROCJPEG
-  for (auto sh : c->rocj_streams)
-    if (sh) (void)rocJpegStreamDestroy(sh);
-  if (c->rocj) (void)rocJpegDestroy(c->rocj);
-#endif
+  auto dispose = [&](Batch &b) {
+    if (b.d_pool) AV1G_HIP_CHECK(av1g_hip::releaseCompleted(b.d_pool));
+    if (b.d_scratch && !b.scratch_freed) AV1G_HIP_CHECK(av1g_hip::releaseCompleted(b.d_scratch));
+    for (auto ev : {b.ev0, b.ev1, b.ev2, b.evh0, b.evh1})
+      if (ev) AV1G_HIP_CHECK(hipEventDestroy(ev));
+    for (auto &it : b.items)
+      if (it->chunk) c->arena.release(it->chunk, it->chunk_bytes);
+  };
+  for (auto &kv : c->held) dispose(*kv.second);
+  for (auto &b : c->done) dispose(*b);
+  for (auto &b : c->failed) dispose(*b);
+  for (auto s : c->streams) AV1G_HIP_CHECK(av1g_hip::destroyStream(s));
   delete c;
 }
 

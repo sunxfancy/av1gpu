@@ -1,3 +1,4 @@
+#include "../../av1core/include/av1g/hip_check.h"
 // ImageMagick-style operations on the decoded planes (imageops.h): the --trim measurement.
 
 #include <hip/hip_runtime.h>
@@ -384,25 +385,25 @@ __global__ void k_chroma_hist(const GpTrimFrame *frames, unsigned long long *his
 void gp_launch_tone_range(const GpTrimFrame &f, int *dRange, hipStream_t st) {
     if (f.w <= 0 || f.h <= 0) return;
     const dim3 grid = tone_grid(std::min((f.w + 255) / 256, 8), f.h);
-    if (f.in10) k_tone_range<uint16_t><<<grid, 256, 0, st>>>(f, dRange);
-    else k_tone_range<uint8_t><<<grid, 256, 0, st>>>(f, dRange);
+    if (f.in10) k_tone_range<uint16_t><<<grid, 256, 0, st>>>(f, dRange), AV1G_HIP_LAUNCHED("k_tone_range", st);
+    else k_tone_range<uint8_t><<<grid, 256, 0, st>>>(f, dRange), AV1G_HIP_LAUNCHED("k_tone_range", st);
 }
 
 void gp_launch_tone(const GpTrimFrame &f, int aw, int ah, const GpToneMap &m, void *du, void *dv, hipStream_t st) {
     if (aw <= 0 || ah <= 0) return;
     const int s = (f.mono || f.yuv444) ? 0 : 1;
     const dim3 grid = tone_grid(((aw >> s) + 127) / 128, ah >> s);
-    if (f.in10 && m.extra) k_tone<uint16_t, true><<<grid, 128, 0, st>>>(f, aw, ah, m, (uint16_t *)du, (uint16_t *)dv);
-    else if (f.in10) k_tone<uint16_t, false><<<grid, 128, 0, st>>>(f, aw, ah, m, (uint16_t *)du, (uint16_t *)dv);
-    else if (m.extra) k_tone<uint8_t, true><<<grid, 128, 0, st>>>(f, aw, ah, m, (uint8_t *)du, (uint8_t *)dv);
-    else k_tone<uint8_t, false><<<grid, 128, 0, st>>>(f, aw, ah, m, (uint8_t *)du, (uint8_t *)dv);
+    if (f.in10 && m.extra) k_tone<uint16_t, true><<<grid, 128, 0, st>>>(f, aw, ah, m, (uint16_t *)du, (uint16_t *)dv), AV1G_HIP_LAUNCHED("k_tone", st);
+    else if (f.in10) k_tone<uint16_t, false><<<grid, 128, 0, st>>>(f, aw, ah, m, (uint16_t *)du, (uint16_t *)dv), AV1G_HIP_LAUNCHED("k_tone", st);
+    else if (m.extra) k_tone<uint8_t, true><<<grid, 128, 0, st>>>(f, aw, ah, m, (uint8_t *)du, (uint8_t *)dv), AV1G_HIP_LAUNCHED("k_tone", st);
+    else k_tone<uint8_t, false><<<grid, 128, 0, st>>>(f, aw, ah, m, (uint8_t *)du, (uint8_t *)dv), AV1G_HIP_LAUNCHED("k_tone", st);
 }
 
 void gp_launch_gray(const GpTrimFrame &f, int aw, int ah, int method, hipStream_t st) {
     if (aw <= 0 || ah <= 0) return;
     const dim3 grid = tone_grid((aw + 127) / 128, ah);
-    if (f.in10) k_gray<uint16_t><<<grid, 128, 0, st>>>(f, aw, ah, method);
-    else k_gray<uint8_t><<<grid, 128, 0, st>>>(f, aw, ah, method);
+    if (f.in10) k_gray<uint16_t><<<grid, 128, 0, st>>>(f, aw, ah, method), AV1G_HIP_LAUNCHED("k_gray", st);
+    else k_gray<uint8_t><<<grid, 128, 0, st>>>(f, aw, ah, method), AV1G_HIP_LAUNCHED("k_gray", st);
 }
 
 void gp_launch_trim_measure(const GpTrimFrame *dFrames, int n, int maxH, float thr, GpTrimBox *dBoxes, int in10, hipStream_t st,
@@ -411,11 +412,11 @@ void gp_launch_trim_measure(const GpTrimFrame *dFrames, int n, int maxH, float t
     const dim3 grid((maxH + kTrimRows - 1) / kTrimRows, n);
     for (int pass = 0; pass < 2; pass++) {
         if (specks) {
-            if (in10) k_trim_measure<uint16_t, true><<<grid, 256, 0, st>>>(dFrames, thr, dBoxes, pass);
-            else k_trim_measure<uint8_t, true><<<grid, 256, 0, st>>>(dFrames, thr, dBoxes, pass);
+            if (in10) k_trim_measure<uint16_t, true><<<grid, 256, 0, st>>>(dFrames, thr, dBoxes, pass), AV1G_HIP_LAUNCHED("k_trim_measure", st);
+            else k_trim_measure<uint8_t, true><<<grid, 256, 0, st>>>(dFrames, thr, dBoxes, pass), AV1G_HIP_LAUNCHED("k_trim_measure", st);
         } else {
-            if (in10) k_trim_measure<uint16_t, false><<<grid, 256, 0, st>>>(dFrames, thr, dBoxes, pass);
-            else k_trim_measure<uint8_t, false><<<grid, 256, 0, st>>>(dFrames, thr, dBoxes, pass);
+            if (in10) k_trim_measure<uint16_t, false><<<grid, 256, 0, st>>>(dFrames, thr, dBoxes, pass), AV1G_HIP_LAUNCHED("k_trim_measure", st);
+            else k_trim_measure<uint8_t, false><<<grid, 256, 0, st>>>(dFrames, thr, dBoxes, pass), AV1G_HIP_LAUNCHED("k_trim_measure", st);
         }
     }
 }
@@ -423,15 +424,15 @@ void gp_launch_trim_measure(const GpTrimFrame *dFrames, int n, int maxH, float t
 void gp_launch_trim_specks(const GpTrimFrame *dFrames, int n, int maxCells, float thr, int in10, hipStream_t st) {
     if (n <= 0 || maxCells <= 0) return;
     const dim3 grid((maxCells + 255) / 256, n);
-    if (in10) k_speck_cells<uint16_t><<<grid, 256, 0, st>>>(dFrames, thr);
-    else k_speck_cells<uint8_t><<<grid, 256, 0, st>>>(dFrames, thr);
-    k_speck_dense<<<grid, 256, 0, st>>>(dFrames);
-    k_speck_keep<<<grid, 256, 0, st>>>(dFrames);
+    if (in10) k_speck_cells<uint16_t><<<grid, 256, 0, st>>>(dFrames, thr), AV1G_HIP_LAUNCHED("k_speck_cells", st);
+    else k_speck_cells<uint8_t><<<grid, 256, 0, st>>>(dFrames, thr), AV1G_HIP_LAUNCHED("k_speck_cells", st);
+    k_speck_dense<<<grid, 256, 0, st>>>(dFrames), AV1G_HIP_LAUNCHED("k_speck_dense", st);
+    k_speck_keep<<<grid, 256, 0, st>>>(dFrames), AV1G_HIP_LAUNCHED("k_speck_keep", st);
 }
 
 void gp_launch_chroma_hist(const GpTrimFrame *dFrames, int n, int maxH, unsigned long long *dHist, int in10, hipStream_t st) {
     if (n <= 0 || maxH <= 0) return;
     const dim3 grid((maxH + kTrimRows - 1) / kTrimRows, n);
-    if (in10) k_chroma_hist<uint16_t><<<grid, 256, 0, st>>>(dFrames, dHist);
-    else k_chroma_hist<uint8_t><<<grid, 256, 0, st>>>(dFrames, dHist);
+    if (in10) k_chroma_hist<uint16_t><<<grid, 256, 0, st>>>(dFrames, dHist), AV1G_HIP_LAUNCHED("k_chroma_hist", st);
+    else k_chroma_hist<uint8_t><<<grid, 256, 0, st>>>(dFrames, dHist), AV1G_HIP_LAUNCHED("k_chroma_hist", st);
 }
