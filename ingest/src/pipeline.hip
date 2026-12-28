@@ -1,5 +1,6 @@
 #include "../../av1core/include/av1g/hip_workspace.h"
 #include "../../av1core/include/av1g/hip_check.h"
+#include "hip_ingest_state.h"
 // Ingest pipeline: CPU entropy-decode workers -> pinned arena -> batcher (H2D + GPU IDCT/finalize)
 // -> consumer (ingest_next_batch / ingest_release_batch).  See ingest_api.h for the contract.
 #ifdef _WIN32
@@ -117,7 +118,7 @@ class Arena {
       free_.erase(it);
       if (sz > n) free_[off + n] = sz - n;
       used_ += n;
-      peak_ = std::max(peak_, used_);
+      peak_.record(used_);
       return base_ + off;
     }
     return nullptr;
@@ -142,7 +143,7 @@ class Arena {
             free_.erase(it);
             if (sz > n) free_[off + n] = sz - n;
             used_ += n;
-            peak_ = std::max(peak_, used_);
+            peak_.record(used_);
             ++serving_;
             cv_.notify_all();
             return base_ + off;
@@ -177,14 +178,15 @@ class Arena {
     closing_ = true;
     cv_.notify_all();
   }
-  size_t peak() const { return peak_; }
+  size_t peak() const { return peak_.get(); }
 
  private:
   uint8_t *base_ = nullptr;
   bool mapped_ = false;   // mmap + cudaHostRegister (else cudaHostAlloc)
   bool map_failed_ = false;
   int device_ = 0;
-  size_t cap_ = 0, used_ = 0, peak_ = 0;
+  size_t cap_ = 0, used_ = 0;
+  ArenaPeak peak_;
   std::map<size_t, size_t> free_;
   std::mutex m_;
   std::condition_variable cv_;
@@ -842,7 +844,10 @@ static bool hw_decode(ingest_ctx *c, Batch *b, const std::vector<int> &hw_items,
     const int fp = first_plane[idx], width = it.info.width, height = it.info.height;
     auto &decoded = b->decoded;
     if (!c->amf->decode(it.bits.data(), it.bits.size(), width, height, decoded)) {
-      ++c->n_hw_failed;
+      {
+        std::lock_guard<std::mutex> lk(c->m);
+        ++c->n_hw_failed;
+      }
       it.meta.decoder_used = b->metas[idx].decoder_used = 0;
       if (!hw_rescue_cpu(c, it, fp, planes, dst, hs)) {
         set_error(c, "AMF JPEG decode and CPU rescue failed");
@@ -1013,7 +1018,9 @@ ingest_ctx *ingest_create(const ingest_config *cfg, char *err, int errlen) {
   if (k.decoder == 0) {
     hipDeviceProp_t props{};
     auto amf = std::make_unique<AmfJpeg>();
-    if (hipGetDeviceProperties(&props, k.device) == hipSuccess && amf->open(props.luid)) {
+    if (AV1G_HIP_CHECK(hipGetDeviceProperties(&props, k.device)) != hipSuccess)
+      return fail("device properties query failed");
+    if (amf->open(props.luid)) {
       c->amf = std::move(amf);
       c->hw = true;
     }
@@ -1027,12 +1034,10 @@ ingest_ctx *ingest_create(const ingest_config *cfg, char *err, int errlen) {
   if (!c->arena.init((size_t)k.pinned_bytes, k.lazy_arena != 0, k.device)) return fail("hipHostMalloc of the pinned arena failed");
   if (c->hw && av1g_hip::workspaceActive() && !c->uploads.init(size_t(256) << 20, false, k.device))
     return fail("hipHostMalloc of the upload arena failed");
-  for (int i = 0; i < k.max_inflight + 1; ++i) {
-    hipStream_t s;
-    if (AV1G_HIP_CHECK(hipStreamCreateWithPriority(&s, hipStreamNonBlocking, c->stream_prio)) != hipSuccess)
-      return fail("stream create failed");
-    c->streams.push_back(s);
-  }
+  if (!ingest::createStreams(c->streams, size_t(k.max_inflight) + 1,
+          [&](hipStream_t *p) { return AV1G_HIP_CHECK(hipStreamCreateWithPriority(p, hipStreamNonBlocking, c->stream_prio)); },
+          [](hipStream_t s) { AV1G_HIP_CHECK(av1g_hip::destroyStream(s)); }))
+    return fail("stream create failed");
   ingest_ctx *raw = c.release();
   for (int i = 0; i < k.n_workers; ++i) raw->workers.emplace_back(worker_main, raw);
   raw->batcher = std::thread(batcher_main, raw);

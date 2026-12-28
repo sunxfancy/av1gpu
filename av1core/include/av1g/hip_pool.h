@@ -98,6 +98,20 @@ public:
         std::lock_guard<std::mutex> guard(lock_);
         return seq_;
     }
+    // Called by the stream owner when there may be no subsequent encode.
+    // Capture the retirement boundary before waiting, without holding lock_.
+    template<class Wait>
+    bool drainRetired(Address stream, Wait wait) {
+        Ticket ticket;
+        {
+            std::lock_guard<std::mutex> guard(lock_);
+            if (!queues_.count(stream)) return true;
+            ticket = seq_;
+        }
+        if (!wait()) return false;
+        complete(stream, ticket);
+        return true;
+    }
     void complete(Address stream, Ticket cutoff) {
         std::lock_guard<std::mutex> guard(lock_);
         auto i = queues_.find(stream);

@@ -122,6 +122,26 @@ hipError_t synchronize(hipStream_t stream) {
     return rc;
 }
 
+hipError_t drainRetired(hipStream_t stream) {
+    hipError_t rc = hipSuccess;
+    if (ws) ws->pool.drainRetired(key(stream), [&] {
+        rc = AV1G_HIP_CHECK(hipStreamSynchronize(stream));
+        return rc == hipSuccess;
+    });
+    return rc;
+}
+
+// The next quality pass reuses this slab. Check after all owners have exited.
+hipError_t checkWorkspace(int qindex, bool report) {
+    if (!ws) return hipSuccess;
+    const auto s = ws->pool.stats();
+    const bool busy = s.live || s.pending || s.used;
+    if (report || busy)
+        std::fprintf(stderr, "HIP workspace q=%d requests=%zu reserved=%zu peak=%zu used=%zu live=%zu pending=%zu\n",
+                     qindex, s.requests, s.reserved, s.peak, s.used, s.live, s.pending);
+    return busy ? hipErrorInvalidValue : hipSuccess;
+}
+
 hipError_t destroyStream(hipStream_t stream) {
     if (ws) ws->pool.forget(key(stream));
     return AV1G_HIP_CHECK(hipStreamDestroy(stream));
@@ -134,7 +154,7 @@ hipError_t finishWorkspace(bool success) {
     auto rc = AV1G_HIP_CHECK(hipDeviceSynchronize());
     if (rc != hipSuccess) return rc;
     const auto s = ws->pool.stats();
-    if (s.live)
+    if (s.live || s.pending || s.used)
         std::fprintf(stderr, "HIP workspace requests=%zu slabs=%zu reserved=%zu peak=%zu live=%zu pending_at_drain=%zu\n",
                      s.requests, ws->slabs.size(), s.reserved, s.peak, s.live, s.pending);
     while (!ws->slabs.empty()) {
@@ -143,6 +163,6 @@ hipError_t finishWorkspace(bool success) {
         ws->slabs.pop_back();
     }
     ws.reset();
-    return success && s.live ? hipErrorInvalidValue : hipSuccess;
+    return success && (s.live || s.pending || s.used) ? hipErrorInvalidValue : hipSuccess;
 }
 } // namespace av1g_hip

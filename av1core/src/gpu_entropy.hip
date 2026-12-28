@@ -20,6 +20,7 @@
 // Output is byte-identical to the CPU writer (src/encoder.cpp), which uses the
 // same headers (dsp.h, blockinfo.h, cdfctx.h, symstream.h, entenc.h).
 #include "gpu_entropy.h"
+#include "hip_entropy_checks.h"
 #include "internal.h"
 #include "av1g/av1g.h"
 #include "av1g/blockinfo.h"
@@ -1292,15 +1293,15 @@ struct WinShared {
 constexpr size_t kWinSmem = sizeof(av1g_cdfs) + sizeof(WinShared);
 constexpr int kWinMaxThreads = 192;   // 3 wavefronts: 96 on wave32 (RDNA), 192 on wave64 (CDNA)
 
-static int win_threads() {
-    int dev = 0;
-    if (AV1G_HIP_CHECK(hipGetDevice(&dev)) != hipSuccess) { av1g_hip::last(__FILE__, __LINE__); dev = 0; }
-    int ws = 32;
-    if (AV1G_HIP_CHECK(hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev)) != hipSuccess || ws < 32) {
-        av1g_hip::last(__FILE__, __LINE__);
-        ws = 32;
-    }
-    return 3 * ws;
+static int win_threads(std::string &err) {
+    hipError_t rc = hipSuccess;
+    const int threads = entropyThreads(
+        [&](int *id) { return rc = AV1G_HIP_CHECK(hipGetDevice(id)); },
+        [&](int *w, int id) { return rc = AV1G_HIP_CHECK(hipDeviceGetAttribute(w, hipDeviceAttributeWarpSize, id)); });
+    if (!threads)
+        err = rc == hipSuccess ? "unsupported entropy wave size" :
+              "HIP entropy wave size query failed: " + std::to_string(int(rc)) + " " + hipGetErrorString(rc);
+    return threads;
 }
 
 // Workgroup-scoped LDS acquire/release on AMDGPU avoids stalling global syms[] prefetches
@@ -1717,6 +1718,8 @@ static void ensure_walk_stack() {
 
 int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scratchBytes, DevResult &out, std::string &err,
                      const DevEvents *ev) {
+    const int wt = win_threads(err);
+    if (!wt) return -1;
     ensure_walk_stack();
     Plan P;
     if (build_plan(b, P, err)) return -1;
@@ -1752,11 +1755,11 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
     const av1g_txb *txb = b.txb + b.frames[0].txbBase;
     const uint32_t nB = P.nB, nT = P.nT, nSb = P.nSb, nTiles = P.nTiles;
     const uint64_t nItems = P.nItems;
-    auto rec = [&](int i) { if (ev) AV1G_HIP_CHECK(hipEventRecord(ev->e[i], s)); };
+    auto rec = [&](int i) { return ev ? AV1G_HIP_CHECK(hipEventRecord(ev->e[i], s)) : hipSuccess; };
     const int TB = 128;
     auto grid = [](uint64_t n, int tb) { return (unsigned)((n + tb - 1) / tb); };
 
-    rec(0);
+    CK(rec(0));
     CK(AV1G_HIP_CHECK(hipMemsetAsync(dSt, 0, sizeof(DevStatus), s)));
     CK(AV1G_HIP_CHECK(hipMemsetAsync(dSbFirst, 0xFF, 4ull * nSb, s)));
     for (uint32_t i = 0; i < P.nF; i += kFrameChunk) {
@@ -1794,7 +1797,7 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
         CK(AV1G_HIP_CHECK(hipMemsetAsync(dBlockPal, 0xFF, 4ull * nB, s)));
         k_palblocks<<<grid(P.nPal, TB), TB, 0, s>>>(dF, P.nF, pg.pals, P.nPal, dBlockPal, dSt), AV1G_HIP_LAUNCHED("k_palblocks", s);
     }
-    rec(1);
+    CK(rec(1));
     bool anyLL = false;   // lossless frames in the batch: the LL instantiations (handle lossy frames too)
     for (const FrameG &g : P.F) anyLL |= g.qidx == 0;
     // trusted records: the producer's maps, eob and tx types (and maybe its tx-block symbol counts) instead of deriving them
@@ -1810,7 +1813,7 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
         if (anyLL) k_txctx<true><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dF, txb, dTxbBlock, b.coeffs, nT, dIscan, cL, cD, dEob, dType), AV1G_HIP_LAUNCHED("k_txctx", s);
         else k_txctx<false><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dF, txb, dTxbBlock, b.coeffs, nT, dIscan, cL, cD, dEob, dType), AV1G_HIP_LAUNCHED("k_txctx", s);
     }
-    rec(2);
+    CK(rec(2));
     uint32_t *cnt = counted ? b.itemCount : dCount;   // the item counts that are scanned
     CK(AV1G_HIP_CHECK(hipMemsetAsync(cnt + nItems, 0, 4, s)));
     if (!counted || b.checkTrusted) {
@@ -1834,10 +1837,10 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
                                                                             counted ? b.itemCount : nullptr, P.miTotal, dm, tm, cL, cD,
                                                                             b.ctxLvl, b.ctxDc, dSt), AV1G_HIP_LAUNCHED("k_check_trusted", s);
     }
-    rec(3);
+    CK(rec(3));
     size_t cubBytes = P.cubItems;
     CK(AV1G_HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, cnt, dOff, (int)(nItems + 1), s)));
-    rec(4);
+    CK(rec(4));
     if (anyLL) k_txsym<true, true><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dBTile, dF, dT, txb, dTxbBlock, b.coeffs, nT, sLvl, sDc,
                                               dEob, dType, cnt, dOff, dSyms, dOff + nItems, P.symCap, trusted), AV1G_HIP_LAUNCHED("k_txsym", s);
     else k_txsym<false, true><<<grid(nT, TB), TB, 0, s>>>(blocks, dBFrame, dBTile, dF, dT, txb, dTxbBlock, b.coeffs, nT, sLvl, sDc,
@@ -1847,21 +1850,20 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
     else k_sbsym<false><<<grid(nSb, 32), 32, 0, s>>>(dSb, nSb, dF, dT, blocks, dBTxbG, sMiSize, sYMode, sSkip, sTx, cnt, dOff, dSyms,
                                           dOff + nItems, P.symCap, dSt, pg), AV1G_HIP_LAUNCHED("k_sbsym", s);
     if (P.nPal) k_palsym<<<2 * P.nPal, 128, 0, s>>>(dF, P.nF, blocks, pg, dSyms, dOff + nItems, P.symCap), AV1G_HIP_LAUNCHED("k_palsym", s);
-    rec(5);
+    CK(rec(5));
     k_tilerange<<<grid(nTiles, 64), 64, 0, s>>>(dT, nTiles, dF, dBTxbG, dOff, nItems, nB, P.symCap, dTb, dTe, dTq, dCapArr,
                                                 dSizes, dSt), AV1G_HIP_LAUNCHED("k_tilerange", s);
     cubBytes = P.cubTiles;
     CK(AV1G_HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, dCapArr, dCapOff, (int)(nTiles + 1), s)));
-    const int wt = win_threads();
     if (g_entropy_mode == 4)
         k_entropy_win<Rc32><<<nTiles, wt, kWinSmem, s>>>(dSyms, dTb, dTe, dTq, dCapOff, dCdfDef, dStaging, dSizes, dSt), AV1G_HIP_LAUNCHED("k_entropy_win", s);
     else
         k_entropy_win<Rc64><<<nTiles, wt, kWinSmem, s>>>(dSyms, dTb, dTe, dTq, dCapOff, dCdfDef, dStaging, dSizes, dSt), AV1G_HIP_LAUNCHED("k_entropy_win", s);
-    rec(6);
+    CK(rec(6));
     cubBytes = P.cubTiles;
     CK(AV1G_HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(dCub, cubBytes, dSizes, dTileOff, (int)(nTiles + 1), s)));
     k_pack<<<nTiles, 128, 0, s>>>(dStaging, dCapOff, dSizes, dTileOff, dPacked, nTiles, dSt), AV1G_HIP_LAUNCHED("k_pack", s);
-    rec(7);
+    CK(rec(7));
     CK(av1g_hip::last(__FILE__, __LINE__));
     out = DevResult();
     out.result = dSt;
@@ -1883,7 +1885,9 @@ int run_batch_device(const DevBatch &b, hipStream_t s, void *scratch, size_t scr
 // ---------------------------------------------------------------------------
 template <class T>
 static int up(T *&d, const T *h, size_t n, size_t &bytes, std::string &err) {
-    CK(AV1G_HIP_CHECK(hipMalloc(&d, std::max<size_t>(1, n) * sizeof(T))));
+    T *p = nullptr;
+    CK(AV1G_HIP_CHECK(hipMalloc(&p, std::max<size_t>(1, n) * sizeof(T))));
+    d = p;
     if (n) CK(AV1G_HIP_CHECK(hipMemcpy(d, h, n * sizeof(T), hipMemcpyHostToDevice)));
     bytes += n * sizeof(T);
     return 0;
@@ -1944,61 +1948,91 @@ int run_batch(const std::vector<const av1g_decision_record *> &frames, bool keep
     if (nF != 1) {
         hB = blocks.data(); hBT = blockTxb.data(); hT = txb.data(); hC = coeffs.data(); hP = pals.data(); hM = cmap.data();
     }
-    hipEvent_t eu0, eu1, ed0, ed1;
-    AV1G_HIP_CHECK(hipEventCreate(&eu0)); AV1G_HIP_CHECK(hipEventCreate(&eu1)); AV1G_HIP_CHECK(hipEventCreate(&ed0)); AV1G_HIP_CHECK(hipEventCreate(&ed1));
-    DevEvents ev;
-    for (auto &e : ev.e) AV1G_HIP_CHECK(hipEventCreate(&e));
+    // A failed upload, retry or rejected offset table must also release
+    // every successfully created resource in the host convenience path.
+    struct Resources {
+        hipEvent_t eu0{}, eu1{}, ed0{}, ed1{};
+        DevEvents ev{};
+        av1g_block *dB = nullptr;
+        uint32_t *dBT = nullptr;
+        av1g_txb *dT = nullptr;
+        int16_t *dC = nullptr;
+        av1g_palette *dP = nullptr;
+        uint8_t *dM = nullptr;
+        void *scratch = nullptr;
+        ~Resources() {
+            void *buffers[] = {scratch, dM, dP, dC, dT, dBT, dB};
+            for (auto p : buffers) if (p) AV1G_HIP_CHECK(hipFree(p));
+            for (auto e : ev.e) if (e) AV1G_HIP_CHECK(hipEventDestroy(e));
+            for (auto e : {ed1, ed0, eu1, eu0}) if (e) AV1G_HIP_CHECK(hipEventDestroy(e));
+        }
+    } owned;
+    auto &[eu0, eu1, ed0, ed1, ev, dB, dBT, dT, dC, dP, dM, scratch] = owned;
+    auto create = [](hipEvent_t &e) {
+        hipEvent_t handle{};
+        auto rc = AV1G_HIP_CHECK(hipEventCreate(&handle));
+        if (rc == hipSuccess) e = handle;
+        return rc;
+    };
+    CK(create(eu0)); CK(create(eu1)); CK(create(ed0)); CK(create(ed1));
+    for (auto &e : ev.e) CK(create(e));
     size_t bytes = 0;
-    AV1G_HIP_CHECK(hipEventRecord(eu0));
-    av1g_block *dB; uint32_t *dBT; av1g_txb *dT; int16_t *dC;
-    av1g_palette *dP;
-    uint8_t *dM;
+    CK(AV1G_HIP_CHECK(hipEventRecord(eu0)));
     if (up(dB, hB, nBk, bytes, err) || up(dBT, hBT, nBk, bytes, err) || up(dT, hT, nTx, bytes, err) || up(dC, hC, nCo, bytes, err) ||
         up(dP, hP, nPa, bytes, err) || up(dM, hM, nMa, bytes, err))
         return -1;
-    AV1G_HIP_CHECK(hipEventRecord(eu1));
+    CK(AV1G_HIP_CHECK(hipEventRecord(eu1)));
     DevBatch b;
     b.frames = df.data();
     b.nFrames = nF;
     b.blocks = dB; b.blockTxb = dBT; b.txb = dT; b.coeffs = dC;
     b.palettes = dP; b.colorMap = dM;
-    void *scratch = nullptr;
     DevResult r;
     DevStatus st;
     for (int attempt = 0; attempt < 2; attempt++) {
         const size_t need = run_batch_device_scratch_bytes(b);
         if (!need) { std::string e2; Plan P; build_plan(b, P, e2); err = e2; return -1; }
-        CK(AV1G_HIP_CHECK(hipMalloc(&scratch, need)));
+        void *allocated = nullptr;
+        CK(AV1G_HIP_CHECK(hipMalloc(&allocated, need)));
+        scratch = allocated;
         if (run_batch_device(b, 0, scratch, need, r, err, &ev)) return -1;
+        if (!validLayout(r, nF, sizeof(DevStatus))) { err = "invalid entropy result layout"; return -1; }
         CK(AV1G_HIP_CHECK(hipMemcpy(&st, r.status, sizeof st, hipMemcpyDeviceToHost)));
         bytes += need;
-        if (!(st.error & AV1G_GPU_ERR_SYMBOLS)) break;
-        AV1G_HIP_CHECK(hipFree(scratch));
+        const bool retry = st.error == AV1G_GPU_ERR_SYMBOLS && !attempt;
+        if (st.error && !retry) { err = "run_batch_device error flags " + std::to_string(st.error); return -1; }
+        if (!validCounters(st, b.symbolCapacity, r.nTiles, r.bytesCapacity, retry)) {
+            err = "invalid entropy counters"; return -1;
+        }
+        if (!retry) break;
         scratch = nullptr;
+        CK(AV1G_HIP_CHECK(hipFree(allocated)));
         bytes -= need;
         b.symbolCapacity = st.symbols;  // exact count, rerun
     }
-    if (st.error) { err = "run_batch_device error flags " + std::to_string(st.error); return -1; }
-    AV1G_HIP_CHECK(hipEventRecord(ed0));
-    std::vector<uint64_t> toff(r.nTiles + 1);
-    CK(AV1G_HIP_CHECK(hipMemcpy(toff.data(), r.tileOffset, 8ull * (r.nTiles + 1), hipMemcpyDeviceToHost)));
-    std::vector<uint8_t> hout(toff[r.nTiles]);
+    CK(AV1G_HIP_CHECK(hipEventRecord(ed0)));
+    std::vector<uint64_t> toff(size_t(r.nTiles) + 1);
+    CK(AV1G_HIP_CHECK(hipMemcpy(toff.data(), r.tileOffset, sizeof(uint64_t) * toff.size(), hipMemcpyDeviceToHost)));
+    if (!validOffsets(toff, r.nTiles, st.bytes)) { err = "invalid entropy tile offsets"; return -1; }
+    std::vector<uint8_t> hout(st.bytes);
     if (!hout.empty()) CK(AV1G_HIP_CHECK(hipMemcpy(hout.data(), r.bytes, hout.size(), hipMemcpyDeviceToHost)));
     std::vector<uint32_t> hsyms;
     std::vector<uint64_t> sb(r.nTiles), se(r.nTiles);
     if (keepSyms) {
         hsyms.resize(st.symbols);
-        if (st.symbols) CK(AV1G_HIP_CHECK(hipMemcpy(hsyms.data(), r.syms, 4ull * st.symbols, hipMemcpyDeviceToHost)));
         CK(AV1G_HIP_CHECK(hipMemcpy(sb.data(), r.symBegin, 8ull * r.nTiles, hipMemcpyDeviceToHost)));
         CK(AV1G_HIP_CHECK(hipMemcpy(se.data(), r.symEnd, 8ull * r.nTiles, hipMemcpyDeviceToHost)));
+        for (uint32_t i = 0; i < r.nTiles; ++i)
+            if (sb[i] > se[i] || se[i] > st.symbols) { err = "invalid entropy symbol range"; return -1; }
+        if (st.symbols) CK(AV1G_HIP_CHECK(hipMemcpy(hsyms.data(), r.syms, 4ull * st.symbols, hipMemcpyDeviceToHost)));
     }
-    AV1G_HIP_CHECK(hipEventRecord(ed1));
+    CK(AV1G_HIP_CHECK(hipEventRecord(ed1)));
     CK(AV1G_HIP_CHECK(hipEventSynchronize(ed1)));
     float m;
-    AV1G_HIP_CHECK(hipEventElapsedTime(&m, eu0, eu1)); res.msUpload = m;
+    CK(AV1G_HIP_CHECK(hipEventElapsedTime(&m, eu0, eu1))); res.msUpload = m;
     double *dst[7] = {&res.msPrep, &res.msMaps, &res.msCount, &res.msScan, &res.msEmit, &res.msEntropy, &res.msPack};
-    for (int i = 0; i < 7; i++) { AV1G_HIP_CHECK(hipEventElapsedTime(&m, ev.e[i], ev.e[i + 1])); *dst[i] = m; }
-    AV1G_HIP_CHECK(hipEventElapsedTime(&m, ed0, ed1)); res.msDownload = m;
+    for (int i = 0; i < 7; i++) { CK(AV1G_HIP_CHECK(hipEventElapsedTime(&m, ev.e[i], ev.e[i + 1]))); *dst[i] = m; }
+    CK(AV1G_HIP_CHECK(hipEventElapsedTime(&m, ed0, ed1))); res.msDownload = m;
     res.tileBytes.assign(nF, {});
     if (keepSyms) res.tileSyms.assign(nF, {});
     for (uint32_t f = 0; f < nF; f++)
@@ -2016,9 +2050,6 @@ int run_batch(const std::vector<const av1g_decision_record *> &frames, bool keep
         res.nTxb = P.nT;
     }
     res.deviceBytes = bytes;
-    AV1G_HIP_CHECK(hipFree(dB)); AV1G_HIP_CHECK(hipFree(dBT)); AV1G_HIP_CHECK(hipFree(dT)); AV1G_HIP_CHECK(hipFree(dC)); AV1G_HIP_CHECK(hipFree(dP)); AV1G_HIP_CHECK(hipFree(dM)); AV1G_HIP_CHECK(hipFree(scratch));
-    for (auto &e : ev.e) AV1G_HIP_CHECK(hipEventDestroy(e));
-    AV1G_HIP_CHECK(hipEventDestroy(eu0)); AV1G_HIP_CHECK(hipEventDestroy(eu1)); AV1G_HIP_CHECK(hipEventDestroy(ed0)); AV1G_HIP_CHECK(hipEventDestroy(ed1));
     return 0;
 }
 
@@ -2026,6 +2057,8 @@ int run_batch(const std::vector<const av1g_decision_record *> &frames, bool keep
 int code_streams(const std::vector<const std::vector<uint32_t> *> &streams, const std::vector<int> &qidx,
                  std::vector<std::vector<uint8_t>> &out, double &ms, std::string &err) {
     const uint32_t n = (uint32_t)streams.size();
+    const int wt = g_entropy_mode >= 3 ? win_threads(err) : 0;
+    if (g_entropy_mode >= 3 && !wt) return -1;
     std::vector<uint32_t> syms;
     std::vector<uint64_t> b(n), e(n), cap(n + 1, 0);
     std::vector<std::pair<const void *, uint64_t>> seen;  // identical stream objects share device data
@@ -2062,7 +2095,6 @@ int code_streams(const std::vector<const std::vector<uint32_t> *> &streams, cons
     hipEvent_t e0, e1;
     AV1G_HIP_CHECK(hipEventCreate(&e0)); AV1G_HIP_CHECK(hipEventCreate(&e1));
     AV1G_HIP_CHECK(hipEventRecord(e0));
-    const int wt = win_threads();
     if (g_entropy_mode == 4) k_entropy_win<Rc32><<<n, wt, kWinSmem>>>(dS, dB, dE, dQ, dCap, dDef, dOut, dSz64, dSt), AV1G_HIP_LAUNCHED("k_entropy_win", nullptr);
     else if (win) k_entropy_win<Rc64><<<n, wt, kWinSmem>>>(dS, dB, dE, dQ, dCap, dDef, dOut, dSz64, dSt), AV1G_HIP_LAUNCHED("k_entropy_win", nullptr);
     else launch_entropy_m4(g_entropy_smem, dS, dB, dE, dQ, dCap, dScr, dPre, dOut, dSize, n);

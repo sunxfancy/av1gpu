@@ -8,6 +8,7 @@
 #include "hip_lifetime.h"
 #include "pinned.h"
 #include "av1g/gpu_entropy.h"
+#include "hip_entropy_checks.h"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -109,10 +110,7 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
         if (av1g_gpu::run_batch_device(b, st, scr.p, need, r, err)) return -1;
         ECK(AV1G_HIP_CHECK(hipEventRecord(timing.end, st)));
         // Validate host metadata before sizing or staging either download.
-        if (!nF || !r.nTiles || !r.result || !r.bytes ||
-            r.resultBytes != sizeof(av1g_gpu::DevStatus) + (uint64_t(r.nTiles) + 1) * sizeof(uint64_t) ||
-            r.frameTile0.size() != uint64_t(nF) + 1 || r.frameTile0.front() != 0 ||
-            r.frameTile0.back() != r.nTiles || !std::is_sorted(r.frameTile0.begin(), r.frameTile0.end())) {
+        if (!av1g_gpu::validLayout(r, nF, sizeof(av1g_gpu::DevStatus))) {
             err = "invalid entropy result layout";
             return -1;
         }
@@ -130,11 +128,8 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
         }
         // k_tilerange derives the count from a uint32 prefix sum. A retry
         // does not produce a usable offset table. Only trust its symbol count.
-        if (!status.symbolCapacity || status.symbols > UINT32_MAX ||
-            (b.symbolCapacity && status.symbolCapacity != b.symbolCapacity) ||
-            status.symbolCapacity / 2 + 256ull * r.nTiles != r.bytesCapacity ||
-            retry != (status.symbols > status.symbolCapacity)) {
-            err = "invalid entropy symbol counters, status " + std::to_string(status.error);
+        if (!av1g_gpu::validCounters(status, b.symbolCapacity, r.nTiles, r.bytesCapacity, retry)) {
+            err = "invalid entropy counters, status " + std::to_string(status.error);
             return -1;
         }
         if (retry) {
@@ -142,13 +137,9 @@ int gp_entropy_dev(const GpDevRecords &R, hipStream_t st, GpEntScratch &scr,
             scr.symbolHint = std::max(scr.symbolHint, b.symbolCapacity);
             continue;
         }
-        if (status.bytes > r.bytesCapacity || status.bytes > std::vector<uint8_t>().max_size()) {
-            err = "invalid entropy payload size " + std::to_string(status.bytes);
-            return -1;
-        }
         off.resize(size_t(r.nTiles) + 1);
         memcpy(off.data(), res.data() + sizeof status, off.size() * sizeof(uint64_t));
-        if (off.front() != 0 || off.back() != status.bytes || !std::is_sorted(off.begin(), off.end())) {
+        if (!av1g_gpu::validOffsets(off, r.nTiles, status.bytes)) {
             err = "invalid entropy tile offsets";
             return -1;
         }

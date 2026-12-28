@@ -40,6 +40,33 @@ int main() {
     CHECK(p.done(c) && !p.done(c));
     CHECK(p.take(1024) && p.take(1024) && !p.take(1));
 
+    // A skipped batch never calls encode. A single-job quality pass has
+    // already completed its last encode when it retires the input.
+    for (bool multiQ : {false, true}) {
+        Pool p;
+        CHECK(p.add(4096, 8 * 1024));
+        for (unsigned i = 0; i < 20; ++i) {
+            const auto lane = i % 3 + 1;
+            auto x = p.take(1024);
+            CHECK(x);
+            if (multiQ) p.complete(lane, p.cutoff());
+            CHECK(p.retire(x, lane));
+            CHECK(p.drainRetired(lane, [] { return true; }));
+            if (multiQ) p.forget(lane);
+            CHECK(!p.stats().pending && !p.stats().used && !p.stats().live);
+        }
+    }
+    Pool race;
+    CHECK(race.add(256, 512));
+    CHECK(race.drainRetired(1, [] { std::abort(); return false; }));
+    CHECK(race.retire(race.take(256), 1));
+    CHECK(!race.drainRetired(1, [] { return false; }));
+    CHECK(race.stats().pending == 1);
+    CHECK(race.drainRetired(1, [&] { return race.retire(race.take(256), 1); }));
+    CHECK(race.stats().pending == 1 && race.stats().used == 256);
+    CHECK(race.drainRetired(1, [] { return true; }));
+    CHECK(!race.stats().used);
+
     Pool q;
     CHECK(q.add(256, 256) && q.retire(q.take(1), 1));
     q.forget(1);

@@ -21,5 +21,7 @@ template<class T> hipError_t allocate(T **ptr, size_t bytes, hipStream_t stream)
 hipError_t retire(void *ptr, hipStream_t stream);
 hipError_t releaseCompleted(void *ptr);
 hipError_t synchronize(hipStream_t stream);
+hipError_t drainRetired(hipStream_t stream);
+hipError_t checkWorkspace(int qindex, bool report);
 hipError_t destroyStream(hipStream_t stream);
 } // namespace av1g_hip

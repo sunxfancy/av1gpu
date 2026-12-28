@@ -1090,6 +1090,7 @@ int main(int argc, char **argv) {
             const std::string suffix = (o.qlist.size() > 1 || o.nameQ) ? ".q" + std::to_string(q) : "";
             rc |= run_batch_mode(c, o.batch, o.outdir, o.gpuEntropy, o.stats, suffix);
             if (rc) break;
+            if (AV1G_HIP_CHECK(av1g_hip::checkWorkspace(q, o.stats)) != hipSuccess) return 1;
         }
         if (AV1G_HIP_CHECK(av1g_hip::finishWorkspace(rc == 0)) != hipSuccess) return 1;
         return rc;

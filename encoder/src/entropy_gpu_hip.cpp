@@ -19,6 +19,8 @@ int gp_assemble_obus(const av1g_frame_params *fp, const std::vector<std::vector<
     if (!av1g::compute_tiles(fp->width, fp->height, fp->tile_cols_log2, fp->tile_rows_log2, tiles)) { err = "tiles"; return -1; }
     const int ntiles = (int)tileData.size();
     if ((uint32_t)ntiles != tiles.cols * tiles.rows) { err = "tile count mismatch"; return -1; }
+    for (const auto &tile : tileData)
+        if (tile.empty()) { err = "empty entropy tile"; return -1; }
     uint64_t maxSz = 0;
     for (int i = 0; i + 1 < ntiles; i++)
         if (tileData[i].size() - 1 > maxSz) maxSz = tileData[i].size() - 1;

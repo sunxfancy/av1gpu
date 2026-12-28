@@ -1001,6 +1001,10 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 // and stalled the list (100 JPEGs: hung after about 75 skips)
                 held.clear();
                 fallback.release();   // (--trim: fallback frames that were all blank)
+                // No encode will fence the retired inputs on this iteration.
+                if (AV1G_HIP_CHECK(av1g_hip::drainRetired(s)) != hipSuccess) {
+                    cancel(); encFail++; return;
+                }
                 const bool idle = ingestDrained.load() && !pending;
                 if (idle && fbDone.load()) {
                     std::lock_guard<std::mutex> lk(fbMu);
@@ -1133,14 +1137,14 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
             if (t.joinable()) t.join();
         // Cancelled jobs may have submitted frees to their producer streams.
         // No producer or consumer may submit another free after both joins.
-        if (queue.cancelled()) {
-            for (int k = 0; k < nEnc; ++k) {
-                auto s = lanes[k].stream;
-                const auto rc = AV1G_HIP_CHECK(av1g_hip::synchronize(s));
-                if (rc != hipSuccess) {
-                    fprintf(stderr, "cancelled encoder stream cleanup: HIP %d\n", (int)rc);
-                    entFail++;
-                }
+        // Even a successful encoder releases its final inputs after its last
+        // encode fence. Drain these before destroying streams or reusing the pool.
+        for (int k = 0; k < nEnc; ++k) {
+            auto s = lanes[k].stream;
+            const auto rc = AV1G_HIP_CHECK(queue.cancelled() ? av1g_hip::synchronize(s) : av1g_hip::drainRetired(s));
+            if (rc != hipSuccess) {
+                fprintf(stderr, "encoder stream cleanup: HIP %d\n", (int)rc);
+                entFail++;
             }
         }
     };

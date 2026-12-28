@@ -21,6 +21,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build dav1d aom-tools
       - run: cmake -S . -B build -G Ninja -DAV1GPU_BACKEND=CPU
       - run: cmake --build build
+      - run: ctest --test-dir build -L hip_host --output-on-failure --no-tests=error
       - run: build/av1g_fuzz --seed 1 --count 1000 --quiet
 
   hip-linux:
@@ -69,7 +70,9 @@ jobs:
           if [ -n "${HIPCXX:-}" ]; then test "$(sed -n 's/^CMAKE_HIP_COMPILER:[^=]*=//p' build/CMakeCache.txt)" = "$HIPCXX"; fi
           cmake --build build --parallel 2
       - name: Run host tests and validate the HIP CLI
-        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^(fuzz_dav1d_aomdec|fuzz_lossless|avif_alpha|help_lists_options)$'
+        run: |
+          ctest --test-dir build -L hip_host --output-on-failure --no-tests=error
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^(fuzz_dav1d_aomdec|fuzz_lossless|avif_alpha|help_lists_options)$'
 
   hip-windows:
     name: HIP / windows-2025 / ROCm ${{ matrix.release }}
@@ -91,6 +94,12 @@ jobs:
         with:
           arch: x64
           toolset: "14.4"
+      - name: Run HIP lifecycle and entropy tests without a GPU
+        shell: cmd
+        run: |
+          cmake -S . -B host -G Ninja -DAV1GPU_BACKEND=CPU -DAV1GPU_TESTS=ON || exit /b 1
+          cmake --build host --target hip_host_tests || exit /b 1
+          ctest --test-dir host -L hip_host --output-on-failure --no-tests=error
       - name: Install ROCm development files
         shell: pwsh
         run: |
