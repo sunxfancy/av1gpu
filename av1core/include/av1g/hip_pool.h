@@ -56,6 +56,21 @@ public:
         return addr;
     }
 
+    // After a successful fence, return only the unused suffix of a live
+    // reservation. Keep the original address and its sole owner unchanged.
+    bool trim(Address addr, size_t keep) {
+        const size_t n = rounded(keep);
+        std::lock_guard<std::mutex> guard(lock_);
+        auto i = blocks_.find(addr);
+        if (!n || i == blocks_.end() || i->second.state != Live || n > i->second.size) return false;
+        if (n == i->second.size) return true;
+        auto tail = blocks_.emplace(addr + n, Block{i->second.size - n, i->second.slab, Live, {}});
+        if (!tail.second) return false;
+        i->second.size = n;
+        recycle(tail.first);
+        return true;
+    }
+
     // Only for ownership which already has a successful completion proof.
     bool done(Address addr) {
         std::lock_guard<std::mutex> guard(lock_);

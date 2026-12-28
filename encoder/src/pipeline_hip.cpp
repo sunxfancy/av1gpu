@@ -10,6 +10,7 @@
 #include "pinned.h"
 #include "kernels.h"
 #include "pack.h"
+#include "hip_pack_layout.h"
 size_t gp_recon_scratch_bytes();   // k_recon.cu (W5/W3)
 void gp_recon_order(const GpBatch &B, uint32_t *dSteps, const uint32_t *dSeg, int nSeg, uint32_t maxSeg, hipStream_t st);   // k_recon_order.cu
 #include "an_stage.h"
@@ -690,6 +691,17 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
                     for (uint32_t col = T.mi_col_starts[tc]; col < T.mi_col_starts[tc + 1]; col += 16)
                         order.push_back({I.sbBase + (row >> 4) * I.sbCols + (col >> 4), tileIndex});
     }
+    // The scan must visit each SB exactly once within its own image.
+    if (!nSb || order.size() != nSb) { err = "invalid pack order size"; return -1; }
+    std::vector<uint8_t> seen(nSb);
+    for (int i = 0; i < n; ++i) {
+        const auto first = imgs[i].sbBase, end = i + 1 < n ? imgs[i+1].sbBase : nSb;
+        if (first >= end || end > nSb) { err = "invalid image SB range"; return -1; }
+        for (auto k = first; k < end; ++k) {
+            const auto sb = order[k].sb;
+            if (sb < first || sb >= end || seen[sb]++) { err = "invalid pack order"; return -1; }
+        }
+    }
     GpPackOrder *dOrder;
     GpPackPrefix *dPrefix, *dImageStarts;
     GpPackOff *dPo;
@@ -1006,6 +1018,17 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     t.sbs = nSb;
     // ---- pack ----
     GPCK(gp_pack_offsets(B, dOrder, dPrefix, dImageStarts, dPo, scanScratch, scanBytes, st));
+    // Best-effort reservation in the existing fixed workspace only. Submit
+    // pack after the GPU scan, without waiting for a host allocation decision.
+    const size_t reserveBytes = std::min<size_t>(size_t(nSb) * 10240, 224u << 20);
+    uint8_t *pool = keepMaps ? av1g_hip::tryReserve(reserveBytes) : nullptr;
+    RecordGuard poolGuard{pool, st, reconUnjoined_, "record pool"};
+    if (pool) {
+        GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[5], st)));
+        gp_launch_pack_reserved(B, dPo, dPrefix + nSb, pool, reserveBytes, st);
+        GPCK(av1g_hip::last(__FILE__, __LINE__));
+        GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[8], st)));
+    }
     std::vector<GpPackPrefix> starts(n + 1);
     GpPinnedStage &PS = gp_pinned();
     if (PS.stage(starts.data(), dImageStarts, starts.size() * sizeof(GpPackPrefix), st)) GPCK(hipErrorOutOfMemory);
@@ -1023,6 +1046,7 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         if (PS.stage(sbCyc.data(), B.sbCyc, nSb * 4, st)) GPCK(hipErrorOutOfMemory);
     }
     GPCK((hipError_t)PS.flush(st));
+    if (stats[6]) { err = "invalid reconstruction counts or pack prefix"; return -1; }
     // k_dp's safety net (dp_net8, k_dp.cuh) coded blocks without an analysis record (stats[5]; 0 unless dp_complete
     // missed a case): the frames it acted in are those with a superblock of non-finite DP cost.  Only then is it copied.
     if (stats[5]) {
@@ -1058,6 +1082,11 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
     }
     std::vector<uint32_t> imgBlk0(n + 1), imgTxb0(n + 1), imgPal0(n + 1);
     std::vector<uint64_t> imgCoef0(n + 1), imgMap0(n + 1);
+    const auto &begin = starts.front();
+    if (begin.blocks || begin.txbs || begin.coeffs || begin.palettes || begin.maps) {
+        err = "invalid first record offset";
+        return -1;
+    }
     for (int i = 0; i <= n; ++i) {
         imgBlk0[i] = starts[i].blocks; imgTxb0[i] = starts[i].txbs; imgPal0[i] = starts[i].palettes;
         imgCoef0[i] = starts[i].coeffs; imgMap0[i] = starts[i].maps;
@@ -1066,6 +1095,16 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         // Every coded superblock contributes at least one leaf. Reject a missing
         // reconstruction result here, before pack or entropy can consume it.
         const uint32_t sbCount = imgs[i].sbCols * imgs[i].sbRows;
+        const auto &a = starts[i], &b = starts[i + 1];
+        const uint64_t count = sbCount;
+        if (b.blocks < a.blocks || b.blocks - a.blocks > count * GP_MAX_LEAVES ||
+            b.txbs < a.txbs || b.txbs - a.txbs > count * B.sbTxbCap ||
+            b.coeffs < a.coeffs || b.coeffs - a.coeffs > count * B.sbCoefCap ||
+            b.palettes < a.palettes || b.palettes - a.palettes > count * GP_SB_PAL ||
+            b.maps < a.maps || b.maps - a.maps > count * GP_SB_MAP) {
+            err = "invalid record offsets for image " + std::to_string(i);
+            return -1;
+        }
         if (starts[i + 1].blocks < starts[i].blocks ||
             starts[i + 1].blocks - starts[i].blocks < sbCount) {
             err = "incomplete reconstruction records for image " + std::to_string(i) +
@@ -1076,38 +1115,43 @@ int GpEncoder::encode(const std::vector<GpFrameIn> &in, std::vector<GpFrameOut> 
         }
     }
     const auto &total = starts.back();
-    const uint32_t gBlk = total.blocks, gTxb = total.txbs, gPal = total.palettes;
-    const uint64_t gCoef = total.coeffs, gMap = total.maps;
-    // record arrays: one allocation; handed to the caller (dev) or freed at the end
-    auto al = [](size_t x) { return (x + 255) & ~(size_t)255; };
-    // (k_pack's other auxiliary arrays - block tile, global first tx block, tx block -> block, -> coefficient - had no
-    // reader and are gone; the entropy stage derives its indices itself)
-    const size_t szB = al((size_t)gBlk * sizeof(av1g_block)), szBT = al((size_t)gBlk * 4), szAux = al(((size_t)gBlk + 1) * 4);
-    const size_t szT = al((size_t)gTxb * sizeof(av1g_txb));
-    const size_t szC = al((size_t)gCoef * 2 + 2);
-    const size_t szP = gPal ? al((size_t)gPal * sizeof(av1g_palette)) : 0, szM = gMap ? al(gMap) : 0;
-    // trusted records: the tx blocks' symbol counts in the symbolizer's item order (blocks + tx blocks + 1)
-    const size_t szCnt = keepMaps ? al(((size_t)gBlk + gTxb + 1) * 4) : 0;
-    const size_t poolBytes = szB + szBT + szAux + szT + szC + szP + szM + szCnt;
-    uint8_t *pool = nullptr;
-    GPCK(AV1G_HIP_CHECK(av1g_hip::allocate((void **)&pool, poolBytes, st)));
-    RecordGuard poolGuard{pool, st, reconUnjoined_, "record pool"};
-    size_t pp = 0;
-    auto take = [&](size_t s) { uint8_t *q = pool + pp; pp += s; return q; };
-    av1g_block *dB = (av1g_block *)take(szB);
-    uint32_t *dBT = (uint32_t *)take(szBT);
-    GpPackAux aux;
-    memset(&aux, 0, sizeof aux);
-    aux.blockFrame = (uint32_t *)take(szAux);
-    av1g_txb *dT = (av1g_txb *)take(szT);
-    int16_t *dC = (int16_t *)take(szC);
-    av1g_palette *dPal = gPal ? (av1g_palette *)take(szP) : nullptr;
-    uint8_t *dMap = gMap ? take(szM) : nullptr;
-    uint32_t *dCnt = keepMaps ? (uint32_t *)take(szCnt) : nullptr;
-    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[5], st)));
-    gp_launch_pack_counts(B, dPo, dB, dBT, dT, dC, aux, st, dPal, dMap, dCnt, 0 /* fp.reduced_tx_set below */);
-    GPCK(av1g_hip::last(__FILE__, __LINE__));
-    GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[8], st)));
+    const uint32_t gBlk = total.blocks;
+    const GpRecordLayout layout = GpRecordLayout::make(total, keepMaps);
+    const size_t poolBytes = layout.bytes;
+    // The successful pinned flush above covers the entire speculative pack.
+    // No reservation or insufficient capacity means no records were written.
+    if (pool && (uint64_t(stats[7]) | (uint64_t(stats[8]) << 32)) != poolBytes) {
+        err = "host and device pack layouts disagree";
+        return -1;
+    }
+    const bool packed = pool && poolBytes <= reserveBytes;
+    if (packed) {
+        GPCK(AV1G_HIP_CHECK(av1g_hip::trimCompleted(pool, poolBytes)));
+    } else {
+        if (pool) {
+            uint8_t *unused = pool;
+            pool = nullptr;
+            GPCK(AV1G_HIP_CHECK(av1g_hip::releaseCompleted(unused)));
+        }
+        GPCK(av1gpu::acquireHip(pool, [&](auto p) {
+            return AV1G_HIP_CHECK(av1g_hip::allocate(p, poolBytes, st));
+        }));
+    }
+    auto *dB = reinterpret_cast<av1g_block *>(pool);
+    auto *dBT = reinterpret_cast<uint32_t *>(pool + layout.bt);
+    GpPackAux aux{};
+    aux.blockFrame = reinterpret_cast<uint32_t *>(pool + layout.frame);
+    auto *dT = reinterpret_cast<av1g_txb *>(pool + layout.tx);
+    auto *dC = reinterpret_cast<int16_t *>(pool + layout.coeff);
+    auto *dPal = total.palettes ? reinterpret_cast<av1g_palette *>(pool + layout.pal) : nullptr;
+    auto *dMap = total.maps ? pool + layout.map : nullptr;
+    auto *dCnt = keepMaps ? reinterpret_cast<uint32_t *>(pool + layout.counts) : nullptr;
+    if (!packed) {
+        GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[5], st)));
+        gp_launch_pack_counts(B, dPo, dB, dBT, dT, dC, aux, st, dPal, dMap, dCnt, 0);
+        GPCK(av1g_hip::last(__FILE__, __LINE__));
+        GPCK(AV1G_HIP_CHECK(hipEventRecord(ev_[8], st)));
+    }
     // ---- frame parameters ----
     for (int i = 0; i < n; i++) {
         const GpImage &I = imgs[i];

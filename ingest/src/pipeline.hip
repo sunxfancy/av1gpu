@@ -105,6 +105,23 @@ class Arena {
     if (base_) AV1G_HIP_CHECK(hipHostFree(base_));
   }
   size_t cap() const { return cap_; }
+  // Only the dispatcher's separate, eagerly mapped upload arena uses this.
+  // Never wait for storage held by a consumer of this dispatcher's work.
+  uint8_t *try_alloc(size_t n) {
+    std::lock_guard<std::mutex> lk(m_);
+    if (closing_ || !base_ || !n || n > cap_ || serving_ != next_ticket_) return nullptr;
+    n = align_up(n, 256);
+    for (auto it = free_.begin(); it != free_.end(); ++it) {
+      if (it->second < n) continue;
+      const size_t off = it->first, sz = it->second;
+      free_.erase(it);
+      if (sz > n) free_[off + n] = sz - n;
+      used_ += n;
+      peak_ = std::max(peak_, used_);
+      return base_ + off;
+    }
+    return nullptr;
+  }
   // Blocks until it fits (FIFO among waiters). Returns nullptr if closing or n > cap.
   uint8_t *alloc(size_t n) {
     n = align_up(std::max<size_t>(n, 1), 256);
@@ -201,6 +218,15 @@ struct Batch {
   size_t pool_bytes = 0, scratch_bytes = 0, native_bytes = 0, coef_bytes = 0;
   bool scratch_freed = false;
   std::vector<uint8_t> hdesc;
+  // Sole owner until ev2 succeeds or the device drains during teardown.
+  uint8_t *upload = nullptr;
+  size_t upload_bytes = 0, upload_offset = 0;
+  std::vector<uint8_t> decoded[3];
+  void finish_upload(Arena &arena) {
+    if (upload) arena.release(upload, upload_bytes);
+    upload = nullptr;
+    for (auto &p : decoded) std::vector<uint8_t>().swap(p);
+  }
 };
 
 struct HostFree {
@@ -220,6 +246,7 @@ using namespace ingest;
 struct ingest_ctx {
   ingest_config cfg;
   Arena arena;
+  Arena uploads;
   std::vector<std::thread> workers;
   std::thread batcher;
   std::vector<hipStream_t> streams;
@@ -677,10 +704,18 @@ static bool dispatch(ingest_ctx *c, std::unique_ptr<Batch> b) {
     c->device_bytes += b->scratch_bytes + b->pool_bytes;
     c->device_peak = std::max(c->device_peak, c->device_bytes);
   }
-  // Descriptors are staged from pageable memory owned by the batch (not the pinned arena: the
-  // batcher must never wait on the arena, workers waiting for arena space depend on it).
-  b->hdesc.assign(desc_bytes, 0);
-  uint8_t *hdesc = b->hdesc.data();
+  // The coefficient workers have their own FIFO arena. This optional
+  // reservation covers the descriptor and the hardware-decoded suffix.
+  b->upload_offset = hw_items.empty() ? nat : size_t(planes[first_plane[hw_items.front()]].nat_off);
+  if (b->upload_offset > nat || nat - b->upload_offset > SIZE_MAX - desc_bytes) {
+    set_error(c, "invalid input upload layout");
+    return false;
+  }
+  b->upload_bytes = desc_bytes + (nat - b->upload_offset);
+  b->upload = c->uploads.try_alloc(b->upload_bytes);
+  if (!b->upload) b->hdesc.resize(desc_bytes);
+  uint8_t *hdesc = b->upload ? b->upload : b->hdesc.data();
+  std::memset(hdesc, 0, desc_bytes);
   std::memcpy(hdesc, planes.data(), planes.size() * sizeof(PlaneDesc));
   std::memcpy(hdesc + o_out, outs.data(), outs.size() * sizeof(OutDesc));
   std::memcpy(hdesc + o_act, acts.data(), acts.size() * sizeof(ActDesc));
@@ -805,7 +840,7 @@ static bool hw_decode(ingest_ctx *c, Batch *b, const std::vector<int> &hw_items,
   for (int idx : hw_items) {
     Item &it = *b->items[idx];
     const int fp = first_plane[idx], width = it.info.width, height = it.info.height;
-    std::vector<uint8_t> decoded[3];
+    auto &decoded = b->decoded;
     if (!c->amf->decode(it.bits.data(), it.bits.size(), width, height, decoded)) {
       ++c->n_hw_failed;
       it.meta.decoder_used = b->metas[idx].decoder_used = 0;
@@ -819,11 +854,28 @@ static bool hw_decode(ingest_ctx *c, Batch *b, const std::vector<int> &hw_items,
     for (int k = 0; k < 3 && err == hipSuccess; ++k) {
       const int w = planes[fp+k].nat_pitch, h = planes[fp+k].hb * 8;
       if (decoded[k].size() != size_t(w) * h) { set_error(c, "AMF plane dimensions mismatch"); return false; }
+      const size_t bytes = decoded[k].size();
+      const uint8_t *src = decoded[k].data();
+      if (b->upload) {
+        const size_t off = size_t(planes[fp+k].nat_off);
+        if (off < b->upload_offset || off > b->native_bytes || bytes > b->native_bytes - off) {
+          set_error(c, "AMF plane outside upload buffer");
+          return false;
+        }
+        // Relative to the end of the native pool, leaving the header intact.
+        auto *p = b->upload + (b->upload_bytes - (b->native_bytes - off));
+        std::memcpy(p, src, bytes);
+        src = p;
+      }
       err = AV1G_HIP_CHECK(hipMemcpy2DAsync(dst[fp+k], planes[fp+k].nat_pitch,
-          decoded[k].data(), w, w, h, hipMemcpyHostToDevice, hs));
+          src, w, w, h, hipMemcpyHostToDevice, hs));
     }
-    const auto drained = AV1G_HIP_CHECK(av1g_hip::synchronize(hs));
-    if (err != hipSuccess || drained != hipSuccess) { set_error(c, "AMF plane upload failed"); return false; }
+    if (err != hipSuccess) { set_error(c, "AMF plane upload failed"); return false; }
+    // Only the pageable fallback reuses the upload source on the next image.
+    if (!b->upload) {
+      const auto drained = AV1G_HIP_CHECK(av1g_hip::synchronize(hs));
+      if (drained != hipSuccess) { set_error(c, "AMF upload sync failed"); return false; }
+    }
   }
   return true;
 }
@@ -973,6 +1025,8 @@ ingest_ctx *ingest_create(const ingest_config *cfg, char *err, int errlen) {
     AV1G_HIP_CHECK(hipMemPoolSetAttribute(mp, hipMemPoolAttrReleaseThreshold, &thr));
   }
   if (!c->arena.init((size_t)k.pinned_bytes, k.lazy_arena != 0, k.device)) return fail("hipHostMalloc of the pinned arena failed");
+  if (c->hw && av1g_hip::workspaceActive() && !c->uploads.init(size_t(256) << 20, false, k.device))
+    return fail("hipHostMalloc of the upload arena failed");
   for (int i = 0; i < k.max_inflight + 1; ++i) {
     hipStream_t s;
     if (AV1G_HIP_CHECK(hipStreamCreateWithPriority(&s, hipStreamNonBlocking, c->stream_prio)) != hipSuccess)
@@ -1001,7 +1055,10 @@ void ingest_finish_submit(ingest_ctx *c) {
 }
 
 int ingest_next_batch(ingest_ctx *c, ingest_batch *out, int timeout_ms) {
-  AV1G_HIP_CHECK(hipSetDevice(c->cfg.device));
+  if (AV1G_HIP_CHECK(hipSetDevice(c->cfg.device)) != hipSuccess) {
+    set_error(c, "setting input consumer device failed");
+    return -2;
+  }
   std::unique_ptr<Batch> b;
   {
     std::unique_lock<std::mutex> lk(c->m);
@@ -1021,6 +1078,7 @@ int ingest_next_batch(ingest_ctx *c, ingest_batch *out, int timeout_ms) {
     retain_failed_batch(c, std::move(b));
     return -2;
   }
+  b->finish_upload(c->uploads);
   // ev2 covers the last access to decoded scratch. No encoder receives
   // the native planes in this mode, so no further stream fence is needed.
   if (!c->cfg.keep_native && av1g_hip::workspaceActive()) {
@@ -1035,9 +1093,13 @@ int ingest_next_batch(ingest_ctx *c, ingest_batch *out, int timeout_ms) {
     c->device_bytes -= b->scratch_bytes;
   }
   float h2d = 0, gpu = 0, hwt = 0;
-  AV1G_HIP_CHECK(hipEventElapsedTime(&h2d, b->ev0, b->ev1));
-  AV1G_HIP_CHECK(hipEventElapsedTime(&gpu, b->ev1, b->ev2));
-  AV1G_HIP_CHECK(hipEventElapsedTime(&hwt, b->evh0, b->evh1));
+  if (AV1G_HIP_CHECK(hipEventElapsedTime(&h2d, b->ev0, b->ev1)) != hipSuccess ||
+      AV1G_HIP_CHECK(hipEventElapsedTime(&gpu, b->ev1, b->ev2)) != hipSuccess ||
+      AV1G_HIP_CHECK(hipEventElapsedTime(&hwt, b->evh0, b->evh1)) != hipSuccess) {
+    set_error(c, "input event timing failed");
+    retain_failed_batch(c, std::move(b));
+    return -2;
+  }
   std::memset(out, 0, sizeof(*out));
   out->batch_id = b->id;
   out->n_images = (int32_t)b->metas.size();
@@ -1160,6 +1222,7 @@ void ingest_destroy(ingest_ctx *c) {
     return;
   }
   auto dispose = [&](Batch &b) {
+    b.finish_upload(c->uploads);
     if (b.d_pool) AV1G_HIP_CHECK(av1g_hip::releaseCompleted(b.d_pool));
     if (b.d_scratch && !b.scratch_freed) AV1G_HIP_CHECK(av1g_hip::releaseCompleted(b.d_scratch));
     for (auto ev : {b.ev0, b.ev1, b.ev2, b.evh0, b.evh1})

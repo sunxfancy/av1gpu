@@ -77,6 +77,14 @@ hipError_t startWorkspace() {
     return hipSuccess;
 }
 
+uint8_t *tryReserve(size_t bytes) {
+    return ws ? reinterpret_cast<uint8_t *>(ws->pool.take(bytes)) : nullptr;
+}
+
+hipError_t trimCompleted(void *ptr, size_t keep) {
+    return ws && ws->pool.trim(key(ptr), keep) ? hipSuccess : hipErrorInvalidValue;
+}
+
 hipError_t allocate(void **ptr, size_t bytes, hipStream_t stream) {
     if (!ws) return AV1G_HIP_CHECK(hipMallocAsync(ptr, bytes, stream));
     if (!ptr) return hipErrorInvalidValue;

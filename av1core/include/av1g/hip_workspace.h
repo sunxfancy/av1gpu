@@ -1,10 +1,14 @@
 #pragma once
+#include <stdint.h>
 #include <hip/hip_runtime.h>
 
 // A single-device batch CLI session. Start before creating any workers,
 // finish after all joins and stream teardown. Library users retain HIP SOMA.
 namespace av1g_hip {
 bool workspaceActive();
+// Optional, fixed pool only. A miss never grows the pool or calls HIP.
+uint8_t *tryReserve(size_t bytes);
+hipError_t trimCompleted(void *ptr, size_t keep);
 hipError_t startWorkspace();
 hipError_t finishWorkspace(bool success);
 hipError_t allocate(void **ptr, size_t bytes, hipStream_t stream);

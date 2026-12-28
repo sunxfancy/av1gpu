@@ -2,6 +2,7 @@
 // table init (host), partition DP, pack, launchers.
 #include "kernels.h"
 #include "pack.h"
+#include "hip_pack_layout.h"
 #include <hipcub/device/device_scan.hpp>
 #include "dev_common.hiph"
 #include "k_dp.hiph"
@@ -28,7 +29,7 @@ __global__ void pack_counts_in_order(const GpSbOut *counts, const GpPackOrder *o
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i == nSb) prefix[i] = {};
     if (i >= nSb) return;
-    const GpSbOut c = counts[order[i].sb];
+    const GpSbOut c = order[i].sb < nSb ? counts[order[i].sb] : GpSbOut{};
     prefix[i] = {c.nBlocks, c.nTxb, c.nPal, c.nCoeffs, c.nMap};
 }
 
@@ -38,8 +39,20 @@ __global__ void scatter_pack_offsets(GpBatch batch, const GpPackOrder *order, co
     if (i == batch.nSb) imageStarts[batch.nimg] = prefix[i];
     if (i >= batch.nSb) return;
     const GpPackOrder key = order[i];
+    // stats[6] is the scan failure flag. The following kernel in this
+    // stream sees the completed flag before it writes any record.
+    if (key.sb >= batch.nSb || batch.sbImg[key.sb] >= uint32_t(batch.nimg)) {
+        atomicExch(batch.stats + 6, 1u);
+        return;
+    }
     const uint32_t img = batch.sbImg[key.sb];
     const uint32_t first = batch.img[img].sbBase;
+    const GpPackPrefix p = prefix[i];
+    if (first > i || (!i && (p.blocks || p.txbs || p.palettes || p.coeffs || p.maps)) ||
+        !gp_valid_pack_step(p, prefix[i+1], batch.sbOut[key.sb], batch.sbTxbCap, batch.sbCoefCap, batch.oPal != nullptr)) {
+        atomicExch(batch.stats + 6, 1u);
+        return;
+    }
     const GpPackPrefix base = prefix[first], cur = prefix[i];
     if (i == first) imageStarts[img] = base;
     GpPackOff o{};
@@ -107,8 +120,27 @@ void gp_launch_an_d(const GpBatch &B, const GpParams &P, const uint32_t *shTotal
 // every tx block in the GPU symbolizer's item order (item of tx block t of block b: t + b + 1, batch-global indices; the
 // blocks' items are k_sbsym's), from the closed loop's eob and the levels while they are copied - the count pass that
 // k_txsym would otherwise run over the coefficients again (av1g_txb_head_syms + av1g_level_syms, symstream.h)
+template<bool reserved>
 __global__ void k_pack(GpBatch B, const GpPackOff *off, av1g_block *oB, uint32_t *oBT, av1g_txb *oT, int16_t *oC, GpPackAux aux,
-                       av1g_palette *oP, uint8_t *oM, uint32_t *itemCount, int reducedTxSet) {
+                       av1g_palette *oP, uint8_t *oM, uint32_t *itemCount, int reducedTxSet,
+                       const GpPackPrefix *total, uint8_t *storage, size_t capacity) {
+    if constexpr (reserved) {
+        if (B.stats[6]) return;
+        const GpRecordLayout l = GpRecordLayout::make(*total, true);
+        if (!blockIdx.x && !threadIdx.x) {
+            B.stats[7] = uint32_t(l.bytes);
+            B.stats[8] = uint32_t(l.bytes >> 32);
+        }
+        if (l.bytes > capacity) return;
+        oB = reinterpret_cast<av1g_block *>(storage);
+        oBT = reinterpret_cast<uint32_t *>(storage + l.bt);
+        aux.blockFrame = reinterpret_cast<uint32_t *>(storage + l.frame);
+        oT = reinterpret_cast<av1g_txb *>(storage + l.tx);
+        oC = reinterpret_cast<int16_t *>(storage + l.coeff);
+        oP = reinterpret_cast<av1g_palette *>(storage + l.pal);
+        oM = storage + l.map;
+        itemCount = reinterpret_cast<uint32_t *>(storage + l.counts);
+    }
     __shared__ uint32_t acc[GP_MAX_TXB_444];             // per tx block: the levels' symbols
     __shared__ uint16_t txbOf16[GP_SB_COEFFS_444 / 16];  // tx block of each 16 coefficients (tx blocks hold 16 * k)
     const uint32_t sb = blockIdx.x;
@@ -547,7 +579,12 @@ void gp_launch_pack(const GpBatch &B, const GpPackOff *dOff, av1g_block *oB, uin
 void gp_launch_pack_counts(const GpBatch &B, const GpPackOff *dOff, av1g_block *oB, uint32_t *oBT, av1g_txb *oT, int16_t *oC,
                            const GpPackAux &aux, hipStream_t st, av1g_palette *oP, uint8_t *oM, uint32_t *itemCount, int reducedTxSet) {
     if (!B.nSb) return;
-    k_pack<<<B.nSb, 256, 0, st>>>(B, dOff, oB, oBT, oT, oC, aux, oP, oM, itemCount, reducedTxSet), AV1G_HIP_LAUNCHED("k_pack", st);
+    k_pack<false><<<B.nSb, 256, 0, st>>>(B, dOff, oB, oBT, oT, oC, aux, oP, oM, itemCount, reducedTxSet, nullptr, nullptr, 0), AV1G_HIP_LAUNCHED("k_pack", st);
+}
+void gp_launch_pack_reserved(const GpBatch &B, const GpPackOff *off, const GpPackPrefix *total,
+                             uint8_t *storage, size_t capacity, hipStream_t st) {
+    k_pack<true><<<B.nSb, 256, 0, st>>>(B, off, nullptr, nullptr, nullptr, nullptr, GpPackAux{},
+        nullptr, nullptr, nullptr, 0, total, storage, capacity), AV1G_HIP_LAUNCHED("k_pack_reserved", st);
 }
 
 // ---------------------------------------------------------------------------

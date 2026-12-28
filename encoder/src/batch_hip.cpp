@@ -600,8 +600,6 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
     // ingest batches one encoder may hold; at least 1, or with GP_ENCODERS >= GP_INGEST_INFLIGHT no encoder took any
     // and the run never finished
     const int heldMax = std::max(1, ic.max_inflight / (nEnc + 1));
-    std::mutex inMu;
-    bool more = true;
     std::atomic<int> encFail{0};
     // WebP/PNG named .jpg (ingest fallbacks): worker threads decode them on the CPU as soon as ingest reports
     // them, upload the planes and queue them; the encoder threads take them into their next batch like
@@ -831,8 +829,11 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
             int fbConv = 0;   // how many of fbHeld are conversion buffers (10-bit, crop / resize), not fallback images
             // ingest batches up to timeoutMs (-1: wait for one), until the batch has GP_ENCODE_MP
             auto takeIngest = [&](int timeoutMs) {
-                std::lock_guard<std::mutex> lk(inMu);
-                while ((pending || more) && (fin.empty() || mpAcc < targetMp) && (int)fin.size() < maxImgs && (int)held.size() < heldMax) {
+                // ingest_next_batch transfers a unique batch under ictx->m,
+                // then waits for that batch only. pending and cursor are local
+                // to this encoder, including any remainder after global EOF.
+                while (!queue.cancelled() && (pending || !ingestDrained.load()) &&
+                       (fin.empty() || mpAcc < targetMp) && (int)fin.size() < maxImgs && (int)held.size() < heldMax) {
                     if (!pending) {
                         const double tw = now_ms();
                         ingest_batch b;
@@ -842,8 +843,8 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                             A.ingestWait += now_ms() - tw;
                         }
                         if (r == -1 && timeoutMs >= 0) break;   // none ready yet
-                        if (r == 0) { more = false; ingestDrained = true; break; }
-                        if (r < 0) { char e2[256]; ingest_last_error(ictx, e2, sizeof e2); fprintf(stderr, "ingest: %s\n", e2); more = false; ingestDrained = true; cancel(); encFail++; break; }
+                        if (r == 0) { ingestDrained = true; break; }
+                        if (r < 0) { char e2[256]; ingest_last_error(ictx, e2, sizeof e2); fprintf(stderr, "ingest: %s\n", e2); ingestDrained = true; cancel(); encFail++; break; }
                         pending.reset(new ingest_batch(b), [ictx, s, &lane](ingest_batch *batch) {
                             // Leave uncertain inputs in ictx->held until ingest_destroy proves completion.
                             if (!lane.quarantined) ingest_release_batch(ictx, batch->batch_id, s);
@@ -914,6 +915,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
             }
             if (!fbHeld.empty()) fbCv.notify_all();   // room in the fallback queue
             takeIngest(-1);
+            if (queue.cancelled()) return;
             batchLabel = srcs.empty() ? "encoder idle" : srcs.front();
             av1g_hip::batch = batchLabel.c_str();
             bool identified = false;
@@ -999,11 +1001,7 @@ int run_batch_mode(const GpConfig &cfg, const std::string &list, const std::stri
                 // and stalled the list (100 JPEGs: hung after about 75 skips)
                 held.clear();
                 fallback.release();   // (--trim: fallback frames that were all blank)
-                bool idle;
-                {
-                    std::lock_guard<std::mutex> lk(inMu);
-                    idle = !more;
-                }
+                const bool idle = ingestDrained.load() && !pending;
                 if (idle && fbDone.load()) {
                     std::lock_guard<std::mutex> lk(fbMu);
                     if (fbReady.empty()) return;
