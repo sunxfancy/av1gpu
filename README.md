@@ -27,6 +27,8 @@
 > than WebP**, and it is **22× faster than NVENC**, the AV1 encoder built into the same GPU. 4:4:4, 10-bit, lossless
 > and transparency included. One prebuilt binary, no CPU farm.
 
+[简体中文](README.zh-CN.md)
+
 ## ⚡ Overview
 
 av1gpu writes AV1 still images in AVIF containers using CUDA or ROCm/HIP. On the CUDA backend, mode search, partitioning, reconstruction,
