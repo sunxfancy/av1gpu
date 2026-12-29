@@ -135,7 +135,7 @@ typedef struct ingest_batch {
   uint8_t *native;            /* device pointer (keep_native only) */
   int64_t native_bytes;
   ingest_image *images;       /* host array [n_images], valid until release */
-  void *stream;               /* cudaStream_t the batch was produced on (already synchronized) */
+  void *stream;               /* GPU stream the batch was produced on (already synchronized) */
   float h2d_ms, gpu_ms;       /* device time: H2D copies, all decode/finalize work after the copies */
   float hw_ms;                /* part of gpu_ms spent in nvJPEG hardware decode calls */
   int32_t n_hw;               /* images decoded by the hardware engine */
@@ -181,6 +181,9 @@ int ingest_get_fallbacks(ingest_ctx *c, ingest_fallback *out, int cap);
 void ingest_get_stats(ingest_ctx *c, ingest_stats *out);
 /* Copies the first pipeline error message (empty if none); returns its length. */
 int ingest_last_error(ingest_ctx *c, char *buf, int len);
+#ifdef AV1GPU_USE_HIP
+void ingest_request_stop(ingest_ctx *c);
+#endif
 void ingest_destroy(ingest_ctx *c);
 
 /* ---- reference / utility entry points (CPU, used by tests and benches) ---- */

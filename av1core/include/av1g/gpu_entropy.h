@@ -46,7 +46,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
-#include <cuda_runtime_api.h>
+#include "av1g/gpu_runtime.h"
 #include "av1g/decisions.h"
 
 namespace av1g_gpu {
@@ -132,11 +132,11 @@ struct DevResult {
 // done (tables, block/SB/tile ranges, delta-q chain), maps + contexts, count, scan, emit, entropy,
 // packed.  The caller creates the events.
 struct DevEvents {
-    cudaEvent_t e[8];
+    av1g_gpu_event e[8];
 };
 
 size_t run_batch_device_scratch_bytes(const DevBatch &b);
-int run_batch_device(const DevBatch &b, cudaStream_t s, void *scratch, size_t scratchBytes, DevResult &out, std::string &err,
+int run_batch_device(const DevBatch &b, av1g_gpu_stream s, void *scratch, size_t scratchBytes, DevResult &out, std::string &err,
                      const DevEvents *ev = nullptr);
 
 // Entropy kernel selection (benchmarks): 3 = two-warp windowed coder with libaom's 64-bit od_ec

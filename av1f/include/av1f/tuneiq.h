@@ -92,7 +92,7 @@ AV1G_HD int av1f_varboost_qindex(int base, unsigned variance, int deltaq_strengt
     double strength = (deltaq_strength_pct / 100.0) * 3.0;
     strength = strength < 0.0 ? 0.0 : strength > 6.0 ? 6.0 : strength;
     if (variance == 0) variance = 1;
-#if defined(__CUDA_ARCH__)   /* no FMA contraction: libaom's C evaluates mul and add separately */
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)   /* no FMA contraction: libaom's C evaluates mul and add separately */
     double ratio = __dadd_rn(__dmul_rn(__dmul_rn(0.15, strength), __dadd_rn(-log2((double)variance), 10.0)), 1.0);
 #else
     double ratio = 0.15 * strength * (-log2((double)variance) + 10.0) + 1.0;
@@ -103,7 +103,7 @@ AV1G_HD int av1f_varboost_qindex(int base, unsigned variance, int deltaq_strengt
     const double target_q = base_q / ratio;
     int t = 0;                                                /* av1_convert_q_to_qindex */
     while (t < 255 && av1f_ac_q_bd(t, bd) / qdiv < target_q) t++;
-#if defined(__CUDA_ARCH__)
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
     int boost = (int)round(__ddiv_rn(__dmul_rn(base + 544.0, (double)(base - t)), 1279.0));
 #else
     int boost = (int)round((base + 544.0) * (base - t) / 1279.0);
